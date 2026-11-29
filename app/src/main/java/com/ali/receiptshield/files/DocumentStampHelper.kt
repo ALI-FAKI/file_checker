@@ -1,4 +1,3 @@
-
 package com.ali.receiptshield.files
 
 import android.content.Context
@@ -228,6 +227,11 @@ class DocumentStampHelper(
             "DOCX RS_V4 manifest stamping currently requires a QR bitmap."
         }
 
+        val canonicalOriginalDocSha256 = integrityManager.computeCanonicalDocxHash(
+            docxBytes = originalBytes,
+            artifactsToStrip = emptyList()
+        )
+
         val entries = unzip(originalBytes)
 
         val documentXml = entries["word/document.xml"]
@@ -353,7 +357,7 @@ class DocumentStampHelper(
             receiptId = receiptId,
             documentFormat = DocumentFormatV4.DOCX,
             stampMode = stampMode,
-            originalDocSha256 = originalDocSha256,
+            originalDocSha256 = canonicalOriginalDocSha256,
             issuerId = issuerId,
             qrPlacement = placementMeta,
             signatureMeta = signatureMeta,
