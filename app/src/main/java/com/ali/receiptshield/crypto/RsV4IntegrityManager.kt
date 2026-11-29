@@ -402,7 +402,8 @@ class RsV4IntegrityManager(
                 }
             }
 
-            if (InjectedArtifactType.QR_IMAGE.name !in verifiedArtifactTypes ||
+            val qrRequired = manifest.stampMode != StampModeV4.SIGNATURE_ONLY
+            if ((qrRequired && InjectedArtifactType.QR_IMAGE.name !in verifiedArtifactTypes) ||
                 InjectedArtifactType.RELATIONSHIP.name !in verifiedArtifactTypes ||
                 InjectedArtifactType.CONTENT_TYPE.name !in verifiedArtifactTypes) {
                 Log.w(TAG, "DOCX integrity failed: required artifact records missing")
@@ -549,6 +550,7 @@ class RsV4IntegrityManager(
         val transformer = TransformerFactory.newInstance().newTransformer().apply {
             setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "no")
             setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+            setOutputProperty(OutputKeys.INDENT, "no")
         }
         val out = ByteArrayOutputStream()
         transformer.transform(DOMSource(doc), StreamResult(out))
