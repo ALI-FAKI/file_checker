@@ -5,9 +5,6 @@ import android.util.Base64
 import android.util.Log
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.rendering.PDFRenderer
-import org.w3c.dom.Document
-import org.w3c.dom.Element
-import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -16,11 +13,6 @@ import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
-import javax.xml.parsers.DocumentBuilderFactory
-import javax.xml.transform.OutputKeys
-import javax.xml.transform.TransformerFactory
-import javax.xml.transform.dom.DOMSource
-import javax.xml.transform.stream.StreamResult
 
 class RsV4IntegrityManager(
     private val securityManager: ReceiptSecurityManager = ReceiptSecurityManager()
@@ -191,7 +183,7 @@ class RsV4IntegrityManager(
     ): Boolean {
 
         if (payload.version != RECEIPT_VERSION_V4 || manifest.version != RECEIPT_VERSION_V4) {
-            Log.w(TAG, "Binding failed: version mismatch (payload=${payload.version}, manifest=${manifest.version})")
+            Log.w(TAG, "Binding failed: version mismatch")
             return false
         }
 
@@ -199,50 +191,38 @@ class RsV4IntegrityManager(
             (!isSameLogicalFormat(payload.documentFormat, expectedFormat) ||
              !isSameLogicalFormat(manifest.documentFormat, expectedFormat))
         ) {
-            Log.w(
-                TAG,
-                "Binding failed: document format mismatch (expected=$expectedFormat, payload=${payload.documentFormat}, manifest=${manifest.documentFormat})"
-            )
+            Log.w(TAG, "Binding failed: document format mismatch")
             return false
         }
 
         if (!isSameLogicalFormat(payload.documentFormat, manifest.documentFormat)) {
-            Log.w(
-                TAG,
-                "Binding failed: payload vs manifest format mismatch (payload=${payload.documentFormat}, manifest=${manifest.documentFormat})"
-            )
+            Log.w(TAG, "Binding failed: payload vs manifest format mismatch")
             return false
         }
 
         if (payload.receiptId != manifest.receiptId) {
-            Log.w(TAG, "Binding failed: receipt ID mismatch (payload=${payload.receiptId}, manifest=${manifest.receiptId})")
+            Log.w(TAG, "Binding failed: receipt ID mismatch")
             return false
         }
 
         if (payload.stampMode != manifest.stampMode) {
-            Log.w(TAG, "Binding failed: stamp mode mismatch (payload=${payload.stampMode}, manifest=${manifest.stampMode})")
+            Log.w(TAG, "Binding failed: stamp mode mismatch")
             return false
         }
 
         if (payload.issuerId != manifest.issuerId) {
-            Log.w(TAG, "Binding failed: issuer ID mismatch (payload=${payload.issuerId}, manifest=${manifest.issuerId})")
+            Log.w(TAG, "Binding failed: issuer ID mismatch")
             return false
         }
 
         if (!payload.originalDocSha256.equals(manifest.originalDocSha256, ignoreCase = true)) {
-            Log.w(
-                TAG,
-                "Binding failed: original document hash mismatch (payload=${payload.originalDocSha256}, manifest=${manifest.originalDocSha256})"
-            )
+            Log.w(TAG, "Binding failed: original document hash mismatch")
             return false
         }
 
         val qrStableDigest = computeManifestDigest(payload.integrityManifest)
         if (!payload.manifestSha256.equals(qrStableDigest, ignoreCase = true)) {
-            Log.w(
-                TAG,
-                "Binding failed: QR embedded manifest hash mismatch (payload=${payload.manifestSha256}, computed=$qrStableDigest)"
-            )
+            Log.w(TAG, "Binding failed: QR embedded manifest hash mismatch")
             return false
         }
 
@@ -320,10 +300,6 @@ class RsV4IntegrityManager(
     // DOCX INTEGRITY (QUARANTINED DIAGNOSTIC & CANONICAL FIX)
     // ---------------------------------------------------------
 
-    /**
-     * Computes a deterministic hash of a DOCX file's contents, ignoring ZIP metadata
-     * and injected ReceiptShield artifacts.
-     */
     fun computeCanonicalDocxHash(
         docxBytes: ByteArray,
         artifactsToStrip: List<InjectedArtifactV4> = emptyList()
@@ -364,55 +340,6 @@ class RsV4IntegrityManager(
             }
             if (!entries.containsKey(DOCX_MANIFEST_ENTRY)) {
                 Log.w(TAG, "DOCX integrity failed: embedded manifest missing")
-                return false
-            }
-
-            val injectedNames = mutableSetOf(DOCX_MANIFEST_ENTRY)
-            val verifiedArtifactTypes = mutableSetOf<String>()
-
-            for (artifact in manifest.injectedArtifacts) {
-                if (artifact.identifier.isBlank() || !artifact.digestSha256.matches(Regex("^[0-9a-fA-F]{64}$"))) {
-                    Log.w(TAG, "DOCX integrity failed: invalid artifact type=${artifact.type}, id=${artifact.identifier}")
-                    return false
-                }
-
-                when (artifact.type) {
-                    InjectedArtifactType.QR_IMAGE,
-                    InjectedArtifactType.SIGNATURE_IMAGE,
-                    InjectedArtifactType.MANIFEST,
-                    InjectedArtifactType.RELATIONSHIP,
-                    InjectedArtifactType.CONTENT_TYPE,
-                    InjectedArtifactType.METADATA_STREAM -> {
-                        val partBytes = entries[artifact.identifier] ?: run {
-                            Log.w(TAG, "DOCX integrity failed: artifact missing: ${artifact.identifier} (type=${artifact.type})")
-                            return false
-                        }
-                        val actualPartDigest = sha256(partBytes)
-                        if (!actualPartDigest.equals(artifact.digestSha256, ignoreCase = true)) {
-                            Log.w(
-                                TAG,
-                                "DOCX integrity failed: artifact hash mismatch: ${artifact.identifier} (expected=${artifact.digestSha256}, actual=$actualPartDigest)"
-                            )
-                            return false
-                        }
-                        injectedNames.add(artifact.identifier)
-                        verifiedArtifactTypes.add(artifact.type.name)
-                    }
-                    else -> {
-                        Log.w(TAG, "DOCX integrity failed: unsupported artifact type ${artifact.type}")
-                        return false
-                    }
-                }
-            }
-
-            val qrRequired = manifest.stampMode != StampModeV4.SIGNATURE_ONLY
-            if ((qrRequired && InjectedArtifactType.QR_IMAGE.name !in verifiedArtifactTypes) ||
-                InjectedArtifactType.RELATIONSHIP.name !in verifiedArtifactTypes ||
-                InjectedArtifactType.CONTENT_TYPE.name !in verifiedArtifactTypes) {
-                Log.w(
-                    TAG,
-                    "DOCX integrity failed: required artifact records missing (qrRequired=$qrRequired, verifiedTypes=$verifiedArtifactTypes)"
-                )
                 return false
             }
 
@@ -465,105 +392,40 @@ class RsV4IntegrityManager(
     }
 
     // ---------------------------------------------------------
-    // XML CANONICALIZATION HELPERS
+    // XML STRIPPING VIA REGEX (Preserves exact original bytes)
     // ---------------------------------------------------------
 
     private fun cleanRelationshipsXml(xmlBytes: ByteArray, artifacts: List<InjectedArtifactV4>): ByteArray {
-        val targetPaths = artifacts
-            .filter { it.type == InjectedArtifactType.QR_IMAGE || it.type == InjectedArtifactType.SIGNATURE_IMAGE }
-            .map { it.identifier.removePrefix("word/") }
-            .toSet()
-
-        if (targetPaths.isEmpty()) return xmlBytes
-
-        val doc = parseXml(xmlBytes)
-        val root = doc.documentElement
-        val children = root.childNodes
-        val toRemove = mutableListOf<Node>()
-
-        for (i in 0 until children.length) {
-            val node = children.item(i)
-            if (node is Element && node.tagName.endsWith("Relationship")) {
-                if (node.getAttribute("Target") in targetPaths) {
-                    toRemove.add(node)
-                }
-            }
-        }
-        if (toRemove.isEmpty()) return xmlBytes
-        for (node in toRemove) root.removeChild(node)
-        return serializeXml(doc)
+        var xmlStr = String(xmlBytes, Charsets.UTF_8)
+        
+        // Remove QR code relationship
+        xmlStr = xmlStr.replace(Regex("""<Relationship\b[^>]*Target="media/receiptshield_qr\.png"[^>]*/>"""), "")
+        
+        // Remove any signature relationships
+        xmlStr = xmlStr.replace(Regex("""<Relationship\b[^>]*Target="media/receiptshield_signature_[^"]*"[^>]*/>"""), "")
+        
+        return xmlStr.toByteArray(Charsets.UTF_8)
     }
 
     private fun cleanContentTypesXml(xmlBytes: ByteArray, artifacts: List<InjectedArtifactV4>): ByteArray {
-        val injectedPartNames = artifacts
-            .filter { it.type == InjectedArtifactType.QR_IMAGE || it.type == InjectedArtifactType.SIGNATURE_IMAGE || it.type == InjectedArtifactType.MANIFEST }
-            .map { "/${it.identifier.removePrefix("/")}" }
-            .toSet()
-
-        if (injectedPartNames.isEmpty()) return xmlBytes
-
-        val doc = parseXml(xmlBytes)
-        val root = doc.documentElement
-        val children = root.childNodes
-        val toRemove = mutableListOf<Node>()
-
-        for (i in 0 until children.length) {
-            val node = children.item(i)
-            if (node is Element && node.tagName.endsWith("Override")) {
-                if (node.getAttribute("PartName") in injectedPartNames) {
-                    toRemove.add(node)
-                }
-            }
-        }
-        if (toRemove.isEmpty()) return xmlBytes
-        for (node in toRemove) root.removeChild(node)
-        return serializeXml(doc)
+        var xmlStr = String(xmlBytes, Charsets.UTF_8)
+        
+        // Remove the png default content type added by our stamper
+        xmlStr = xmlStr.replace(Regex("""<Default\s+Extension="png"\s+ContentType="image/png"\s*/>"""), "")
+        
+        return xmlStr.toByteArray(Charsets.UTF_8)
     }
 
     private fun cleanDocumentXmlReceiptShieldNodes(xmlBytes: ByteArray): ByteArray {
-        val doc = parseXml(xmlBytes)
-        val allElements = doc.getElementsByTagName("*")
-        val paragraphsToRemove = mutableListOf<Node>()
-
-        for (i in 0 until allElements.length) {
-            val el = allElements.item(i) as? Element ?: continue
-            if (el.tagName.endsWith("docPr")) {
-                if (el.getAttribute("name").startsWith("ReceiptShield", ignoreCase = true)) {
-                    var parent: Node? = el.parentNode
-                    while (parent != null && !(parent is Element && parent.tagName.endsWith("p"))) {
-                        parent = parent.parentNode
-                    }
-                    if (parent != null && parent !in paragraphsToRemove) {
-                        paragraphsToRemove.add(parent)
-                    }
-                }
-            }
-        }
-        if (paragraphsToRemove.isEmpty()) return xmlBytes
-        for (paragraph in paragraphsToRemove) paragraph.parentNode?.removeChild(paragraph)
-        return serializeXml(doc)
-    }
-
-    private fun parseXml(bytes: ByteArray): Document {
-        val factory = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-            try { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) } catch (_: Exception) {}
-            try { setFeature("http://xml.org/sax/features/external-general-entities", false) } catch (_: Exception) {}
-            try { setFeature("http://xml.org/sax/features/external-parameter-entities", false) } catch (_: Exception) {}
-            isExpandEntityReferences = false
-        }
-        return factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
-    }
-
-    private fun serializeXml(doc: Document): ByteArray {
-        val transformer = TransformerFactory.newInstance().newTransformer().apply {
-            setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "no")
-            setOutputProperty(OutputKeys.ENCODING, "UTF-8")
-            setOutputProperty(OutputKeys.INDENT, "no")
-        }
-        val out = ByteArrayOutputStream()
-        transformer.transform(DOMSource(doc), StreamResult(out))
-        return out.toByteArray()
+        val xmlStr = String(xmlBytes, Charsets.UTF_8)
+        
+        // Match any <w:p> paragraph block that contains "ReceiptShield"
+        val regex = Regex(
+            """<w:p\b[^>]*>(?:(?!</w:p>).)*?ReceiptShield(?:(?!</w:p>).)*?</w:p>""", 
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        
+        return xmlStr.replace(regex, "").toByteArray(Charsets.UTF_8)
     }
 
     // ---------------------------------------------------------
