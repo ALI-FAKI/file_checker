@@ -1,4 +1,3 @@
-
 package com.ali.receiptshield.crypto
 
 import android.graphics.Bitmap
@@ -46,25 +45,26 @@ class ReceiptSecurityManager(
     /**
      * Computes the stable manifest digest used by the QR payload.
      *
-     * Artifact records and the final manifest signature are excluded
-     * because they are only available after the document is stamped.
+     * Artifact records and signature records are excluded because they
+     * are only available after the document is stamped and co-signed.
      *
      * All stable identity and document metadata fields remain included.
      */
     fun computeManifestSha256(manifest: IntegrityManifestV4): String {
         val stableManifest = manifest.copy(
             injectedArtifacts = emptyList(),
-            finalManifestSignatureBase64 = ""
+            signatures = emptyList()
         )
 
         return sha256Bytes(stableManifest.toCanonicalBytes())
     }
 
     /**
-     * Signs the completed manifest after all injected artifact records
-     * have been generated.
+     * Appends a new cryptographic signature to the manifest.
      *
-     * The signature field is excluded from the signing bytes.
+     * The signing bytes exclude the signatures list itself, so this
+     * can be called repeatedly for co-signing without invalidating
+     * earlier signatures.
      */
     fun signFinalManifestV4(
         manifest: IntegrityManifestV4
@@ -113,8 +113,24 @@ class ReceiptSecurityManager(
                 "Final manifest signing returned an empty signature."
             }
 
+            val publicKey = try {
+                keyManager.getPublicKeyBase64()
+            } catch (e: Throwable) {
+                throw IllegalStateException(
+                    "Could not access the device public key.",
+                    e
+                )
+            }
+
+            val newSignature = ManifestSignatureV4(
+                issuerId = manifest.issuerId.trim(),
+                publicKeyBase64 = publicKey,
+                signatureBase64 = signature,
+                signedAtMillis = System.currentTimeMillis()
+            )
+
             manifest.copy(
-                finalManifestSignatureBase64 = signature
+                signatures = manifest.signatures + newSignature
             )
         } catch (e: Exception) {
             Log.e(TAG, "Final manifest signing failed", e)
@@ -129,8 +145,11 @@ class ReceiptSecurityManager(
     }
 
     /**
-     * Verifies the completed manifest signature using the public key
-     * carried by the QR payload.
+     * Verifies every signature in the manifest.
+     *
+     * The `publicKeyBase64` parameter is intentionally kept for API
+     * compatibility with callers that pass the QR payload's public key.
+     * Each signature is now verified against its own embedded public key.
      */
     fun verifyFinalManifestSignatureV4(
         manifest: IntegrityManifestV4,
@@ -140,9 +159,9 @@ class ReceiptSecurityManager(
         if (manifest.version != RECEIPT_VERSION_V4) return false
         if (manifest.receiptId.isBlank()) return false
         if (manifest.issuerId.isBlank()) return false
-        if (publicKeyBase64.isBlank()) return false
 
-        if (manifest.finalManifestSignatureBase64.isBlank()) {
+        if (manifest.signatures.isEmpty()) {
+            Log.w(TAG, "Manifest has no signatures to verify")
             return false
         }
 
@@ -170,16 +189,46 @@ class ReceiptSecurityManager(
             }
         }
 
-        return try {
-            keyManager.verify(
-                data = manifest.toFinalManifestSigningBytes(),
-                signatureBase64 = manifest.finalManifestSignatureBase64,
-                publicKeyBase64 = publicKeyBase64
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Final manifest signature verification failed", e)
-            false
+        val signingBytes = manifest.toFinalManifestSigningBytes()
+
+        for (sig in manifest.signatures) {
+            if (sig.publicKeyBase64.isBlank()) {
+                Log.w(
+                    TAG,
+                    "Signature for issuer ${sig.issuerId} has empty public key"
+                )
+                return false
+            }
+
+            if (sig.signatureBase64.isBlank()) {
+                Log.w(
+                    TAG,
+                    "Signature for issuer ${sig.issuerId} is empty"
+                )
+                return false
+            }
+
+            val isValid = try {
+                keyManager.verify(
+                    data = signingBytes,
+                    signatureBase64 = sig.signatureBase64,
+                    publicKeyBase64 = sig.publicKeyBase64
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Signature verification threw for ${sig.issuerId}", e)
+                false
+            }
+
+            if (!isValid) {
+                Log.w(
+                    TAG,
+                    "Signature verification failed for issuer: ${sig.issuerId}"
+                )
+                return false
+            }
         }
+
+        return true
     }
 
     fun computePerceptualHash(bitmap: Bitmap): String {
@@ -309,7 +358,7 @@ class ReceiptSecurityManager(
             )
         }
 
-        // This digest excludes post-stamping artifact records.
+        // This digest excludes post-stamping artifact records and signatures.
         val manifestSha256 = computeManifestSha256(integrityManifest)
 
         val unsignedPayload = ReceiptPayloadV4(
@@ -520,10 +569,6 @@ class ReceiptSecurityManager(
         }
     }
 
-    /**
-     * A more robust QR decoder for camera photos.
-     * Tries the full image first, then the center square.
-     */
     fun decodeQRCodeRobust(bitmap: Bitmap): String? {
 
         val fullResult = decodeQRCode(bitmap)
