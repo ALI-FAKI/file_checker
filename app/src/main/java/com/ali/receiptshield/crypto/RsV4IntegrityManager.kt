@@ -213,7 +213,7 @@ class RsV4IntegrityManager(
         }
 
         // Removed strict equality checks on qrPlacement and signatureMeta due to Float/Double precision.
-        
+
         // Verify the QR's manifest hash matches the manifest embedded inside the QR.
         val qrStableDigest = computeManifestDigest(payload.integrityManifest)
         if (!payload.manifestSha256.equals(qrStableDigest, ignoreCase = true)) {
@@ -512,7 +512,6 @@ class RsV4IntegrityManager(
             try { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) } catch (_: Exception) {}
             try { setFeature("http://xml.org/sax/features/external-general-entities", false) } catch (_: Exception) {}
             try { setFeature("http://xml.org/sax/features/external-parameter-entities", false) } catch (_: Exception) {}
-            isXIncludeAware = false
             isExpandEntityReferences = false
         }
         return factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
