@@ -1,4 +1,3 @@
-
 package com.ali.receiptshield.crypto
 
 import org.json.JSONArray
@@ -92,6 +91,14 @@ data class InjectedArtifactV4(
     val digestSha256: String
 )
 
+// NEW: A single co-signer record on the manifest
+data class ManifestSignatureV4(
+    val issuerId: String,
+    val publicKeyBase64: String,
+    val signatureBase64: String,
+    val signedAtMillis: Long
+)
+
 data class IntegrityManifestV4(
     val version: String = RECEIPT_VERSION_V4,
     val receiptId: String,
@@ -105,13 +112,13 @@ data class IntegrityManifestV4(
     val signatureMeta: SignatureMetaV4? = null,
     val injectedArtifacts: List<InjectedArtifactV4> = emptyList(),
 
-    // RSA signature over the completed manifest.
+    // NEW: List of signatures (multi-signer support).
     // This field is deliberately excluded from its own signing bytes.
-    val finalManifestSignatureBase64: String = ""
+    val signatures: List<ManifestSignatureV4> = emptyList()
 ) {
 
     /**
-     * Complete serialized manifest, including its final signature.
+     * Complete serialized manifest, including its signatures.
      */
     fun toCanonicalBytes(): ByteArray {
         return toJsonString().toByteArray(Charsets.UTF_8)
@@ -120,16 +127,17 @@ data class IntegrityManifestV4(
     /**
      * Canonical bytes used when signing the completed manifest.
      *
-     * The signature field is excluded to prevent circular signing.
-     * All other manifest fields, including every artifact, are included.
+     * The signatures list is excluded to prevent circular signing
+     * and to allow new signatures to be appended without invalidating
+     * earlier ones.
      */
     fun toFinalManifestSigningBytes(): ByteArray {
-        return toJsonString(includeFinalManifestSignature = false)
+        return toJsonString(includeSignatures = false)
             .toByteArray(Charsets.UTF_8)
     }
 
     fun toJsonString(
-        includeFinalManifestSignature: Boolean = true
+        includeSignatures: Boolean = true
     ): String {
         return JSONObject().apply {
             put("version", version)
@@ -176,11 +184,19 @@ data class IntegrityManifestV4(
 
             put("injectedArtifacts", artifactsArray)
 
-            if (includeFinalManifestSignature) {
-                put(
-                    "finalManifestSignatureBase64",
-                    finalManifestSignatureBase64
-                )
+            if (includeSignatures) {
+                val signaturesArray = JSONArray()
+
+                signatures.forEach { sig ->
+                    signaturesArray.put(JSONObject().apply {
+                        put("issuerId", sig.issuerId)
+                        put("publicKeyBase64", sig.publicKeyBase64)
+                        put("signatureBase64", sig.signatureBase64)
+                        put("signedAtMillis", sig.signedAtMillis)
+                    })
+                }
+
+                put("signatures", signaturesArray)
             }
         }.toString()
     }
@@ -245,6 +261,25 @@ data class IntegrityManifestV4(
                     }
                 }
 
+                val signatures = mutableListOf<ManifestSignatureV4>()
+
+                if (json.has("signatures")) {
+                    val array = json.getJSONArray("signatures")
+
+                    for (i in 0 until array.length()) {
+                        val sig = array.getJSONObject(i)
+
+                        signatures.add(
+                            ManifestSignatureV4(
+                                issuerId = sig.getString("issuerId"),
+                                publicKeyBase64 = sig.getString("publicKeyBase64"),
+                                signatureBase64 = sig.getString("signatureBase64"),
+                                signedAtMillis = sig.getLong("signedAtMillis")
+                            )
+                        )
+                    }
+                }
+
                 IntegrityManifestV4(
                     version = json.optString(
                         "version",
@@ -267,10 +302,7 @@ data class IntegrityManifestV4(
                     qrPlacement = qrPlacement,
                     signatureMeta = signatureMeta,
                     injectedArtifacts = artifacts,
-                    finalManifestSignatureBase64 = json.optString(
-                        "finalManifestSignatureBase64",
-                        ""
-                    )
+                    signatures = signatures
                 )
             } catch (_: Exception) {
                 null
