@@ -23,7 +23,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.ali.receiptshield.crypto.DocumentFormatV4
-import com.ali.receiptshield.crypto.PlacementMetaV4
 import com.ali.receiptshield.crypto.RECEIPT_VERSION_V4
 import com.ali.receiptshield.crypto.ReceiptKeyManager
 import com.ali.receiptshield.crypto.ReceiptPayloadV4
@@ -194,10 +193,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // --- NEW: Initialize Faki Diagnostics ---
-        FakiDiagnostics.initialize(this)
-        FakiDiagnostics.log("ReceiptShield launched successfully")
-
         try {
             binding = ActivityMainBinding.inflate(layoutInflater)
             setContentView(binding.root)
@@ -292,27 +287,6 @@ class MainActivity : AppCompatActivity() {
         ).apply { topMargin = 20 }
 
         settingsSection.addView(button, params)
-
-        // --- NEW: Add a Test Crash Button right below the issuer button ---
-        val crashTestButton = MaterialButton(this).apply {
-            text = "🧪 TEST FATAL CRASH (SDK)"
-            isAllCaps = false
-            textSize = 14f
-            setBackgroundColor(Color.RED)
-            setTextColor(Color.WHITE)
-            setOnClickListener {
-                FakiDiagnostics.log("User manually triggered a test crash from ReceiptShield!")
-                throw RuntimeException("This is a deliberate test crash from ReceiptShield!")
-            }
-        }
-        
-        val crashParams = ViewGroup.MarginLayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = 12 }
-
-        settingsSection.addView(crashTestButton, crashParams)
-        // -----------------------------------------------------------------
     }
 
     private fun promptStampOptions(uri: Uri) {
@@ -384,7 +358,11 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val hash = withContext(Dispatchers.Default) {
-                    securityManager.hashInputStream(originalBytes.inputStream())
+                    if (extension == "docx") {
+                        integrityManager.computeCanonicalDocxHash(originalBytes)
+                    } else {
+                        securityManager.hashInputStream(originalBytes.inputStream())
+                    }
                 }
 
                 pendingOriginalHash = hash
@@ -984,7 +962,6 @@ class MainActivity : AppCompatActivity() {
             binding.btnTrustIssuer.setOnClickListener(null)
 
             try {
-                // 1. Load the full-resolution image on a background thread
                 val bitmap = withContext(Dispatchers.IO) {
                     contentResolver.openInputStream(imageUri)?.use { stream ->
                         BitmapFactory.decodeStream(stream)
@@ -998,7 +975,6 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
 
-                // 2. Use the robust decoder (tries full image, then center crop)
                 val payloadString = withContext(Dispatchers.Default) {
                     val result = securityManager.decodeQRCodeRobust(bitmap)
                     bitmap.recycle()
