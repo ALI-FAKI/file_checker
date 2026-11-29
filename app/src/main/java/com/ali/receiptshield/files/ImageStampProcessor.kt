@@ -1,9 +1,9 @@
-
 package com.ali.receiptshield.files
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import com.ali.receiptshield.crypto.DocumentFormatV4
@@ -65,60 +65,33 @@ object ImageStampProcessor {
                 throw IOException("Stamped image is empty.")
             }
 
-            val stampedDigest =
-                securityManager.sha256Bytes(stampedBytes)
+            val stampedDigest = securityManager.sha256Bytes(stampedBytes)
 
             // Determine the original image format.
-            val detectedFormat =
-                DocumentFormatV4.fromFileNameOrMime(
-                    originalImage.name,
-                    null
-                ) ?: DocumentFormatV4.PNG
+            val detectedFormat = DocumentFormatV4.fromFileNameOrMime(originalImage.name, null)
+                ?: DocumentFormatV4.PNG
 
             // Resolve the stamping mode.
             val stampMode = when {
-                config.mode.includesQr &&
-                    config.mode.includesSignature ->
-                    StampModeV4.QR_AND_SIGNATURE
-
-                config.mode.includesSignature ->
-                    StampModeV4.SIGNATURE_ONLY
-
-                else ->
-                    StampModeV4.QR_ONLY
+                config.mode.includesQr && config.mode.includesSignature -> StampModeV4.QR_AND_SIGNATURE
+                config.mode.includesSignature -> StampModeV4.SIGNATURE_ONLY
+                else -> StampModeV4.QR_ONLY
             }
 
             // Prepare placement metadata.
-            val qrPlacementMeta =
-                config.toQrPlacementMetaV4()
+            val qrPlacementMeta = config.toQrPlacementMetaV4()
 
             // Prepare signature metadata when a signature is included.
-            val signatureMeta =
-                if (config.mode.includesSignature) {
-                    val signature = config.signature
-                        ?: throw IOException(
-                            "Signature configuration is missing."
-                        )
-
-                    if (
-                        !signature.isSignatureFileAvailable()
-                    ) {
-                        throw IOException(
-                            "Signature image is missing or empty."
-                        )
-                    }
-
-                    val signatureDigest =
-                        securityManager.sha256Bytes(
-                            signature.signatureFile.readBytes()
-                        )
-
-                    config.toSignatureMetaV4(
-                        signatureDigest
-                    )
-                } else {
-                    null
+            val signatureMeta = if (config.mode.includesSignature) {
+                val signature = config.signature ?: throw IOException("Signature configuration is missing.")
+                if (!signature.isSignatureFileAvailable()) {
+                    throw IOException("Signature image is missing or empty.")
                 }
+                val signatureDigest = securityManager.sha256Bytes(signature.signatureFile.readBytes())
+                config.toSignatureMetaV4(signatureDigest)
+            } else {
+                null
+            }
 
             // Build the final manifest with the stamped-image artifact.
             val manifest = integrityManager.buildManifest(
@@ -139,22 +112,15 @@ object ImageStampProcessor {
             )
 
             // Sign the completed manifest after all artifact hashes are known.
-            val signedManifest =
-                integrityManager.signCompletedManifest(manifest)
+            val signedManifest = integrityManager.signCompletedManifest(manifest)
 
             // Embed the signed manifest into the image.
-            val finalBytes =
-                integrityManager.embedManifestInImageBytes(
-                    stampedBytes,
-                    signedManifest
-                )
+            val finalBytes = integrityManager.embedManifestInImageBytes(stampedBytes, signedManifest)
 
             outputFile.parentFile?.mkdirs()
 
             if (!outputFile.parentFile?.exists().orFalse()) {
-                throw IOException(
-                    "Could not create output directory."
-                )
+                throw IOException("Could not create output directory.")
             }
 
             outputFile.writeBytes(finalBytes)
@@ -187,18 +153,12 @@ object ImageStampProcessor {
 
         val config = configuration.normalized()
 
-        if (
-            config.mode.includesQr &&
-            (qrBitmap == null || qrBitmap.isRecycled)
-        ) {
+        if (config.mode.includesQr && (qrBitmap == null || qrBitmap.isRecycled)) {
             throw IOException("QR code bitmap is unavailable.")
         }
 
-        val source = BitmapFactory.decodeFile(
-            originalImage.absolutePath
-        ) ?: throw IOException(
-            "Could not decode original image."
-        )
+        val source = BitmapFactory.decodeFile(originalImage.absolutePath)
+            ?: throw IOException("Could not decode original image.")
 
         var signatureBitmap: Bitmap? = null
 
@@ -206,37 +166,26 @@ object ImageStampProcessor {
             // Load the signature when required.
             if (config.mode.includesSignature) {
                 val signatureFile = config.signature!!.signatureFile
-
-                if (
-                    !signatureFile.exists() ||
-                    signatureFile.length() <= 0L
-                ) {
-                    throw IOException(
-                        "Signature image is missing or empty."
-                    )
+                if (!signatureFile.exists() || signatureFile.length() <= 0L) {
+                    throw IOException("Signature image is missing or empty.")
                 }
-
-                signatureBitmap = BitmapFactory.decodeFile(
-                    signatureFile.absolutePath
-                ) ?: throw IOException(
-                    "Could not decode signature image."
-                )
+                signatureBitmap = BitmapFactory.decodeFile(signatureFile.absolutePath)
+                    ?: throw IOException("Could not decode signature image.")
             }
 
-            val result = source.copy(
-                Bitmap.Config.ARGB_8888,
-                true
-            ) ?: throw IOException(
-                "Could not prepare output image."
-            )
+            val result = source.copy(Bitmap.Config.ARGB_8888, true)
+                ?: throw IOException("Could not prepare output image.")
 
             try {
                 val canvas = Canvas(result)
 
-                val paint = Paint(
-                    Paint.ANTI_ALIAS_FLAG or
-                        Paint.FILTER_BITMAP_FLAG
-                )
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                
+                // Paint for the white QR background
+                val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE
+                    style = Paint.Style.FILL
+                }
 
                 // -------------------------------------------------
                 // QR CODE
@@ -248,37 +197,32 @@ object ImageStampProcessor {
                     val left = placement.x * result.width
                     val top = placement.y * result.height
 
-                    val requestedSize =
-                        placement.width * result.width
+                    val requestedSize = placement.width * result.width
+                    val availableWidth = result.width - left
+                    val availableHeight = result.height - top
 
-                    val availableWidth =
-                        result.width - left
-
-                    val availableHeight =
-                        result.height - top
-
-                    val size = requestedSize.coerceAtMost(
-                        minOf(
-                            availableWidth,
-                            availableHeight
-                        )
-                    )
+                    val size = requestedSize.coerceAtMost(minOf(availableWidth, availableHeight))
 
                     if (size <= 0f) {
-                        throw IOException(
-                            "Invalid QR code position."
-                        )
+                        throw IOException("Invalid QR code position.")
                     }
+
+                    // FIX: Draw a solid white background rectangle with padding
+                    // to ensure the QR code has high contrast on any image.
+                    val margin = (size * 0.05f).coerceAtLeast(10f)
+                    val backgroundRect = RectF(
+                        left - margin,
+                        top - margin,
+                        left + size + margin,
+                        top + size + margin
+                    )
+                    
+                    canvas.drawRoundRect(backgroundRect, 8f, 8f, backgroundPaint)
 
                     canvas.drawBitmap(
                         qrBitmap!!,
                         null,
-                        RectF(
-                            left,
-                            top,
-                            left + size,
-                            top + size
-                        ),
+                        RectF(left, top, left + size, top + size),
                         paint
                     )
                 }
@@ -289,31 +233,20 @@ object ImageStampProcessor {
 
                 if (config.mode.includesSignature) {
                     val signature = config.signature!!
-                    val placement =
-                        signature.placement.normalized()
+                    val placement = signature.placement.normalized()
 
                     val bitmap = signatureBitmap!!
 
                     val left = placement.x * result.width
                     val top = placement.y * result.height
 
-                    val requestedWidth =
-                        placement.width * result.width
+                    val requestedWidth = placement.width * result.width
+                    val availableWidth = result.width - left
+                    val availableHeight = result.height - top
 
-                    val availableWidth =
-                        result.width - left
+                    val aspectRatio = bitmap.height.toFloat() / bitmap.width.toFloat()
 
-                    val availableHeight =
-                        result.height - top
-
-                    val aspectRatio =
-                        bitmap.height.toFloat() /
-                            bitmap.width.toFloat()
-
-                    var width = requestedWidth.coerceAtMost(
-                        availableWidth
-                    )
-
+                    var width = requestedWidth.coerceAtMost(availableWidth)
                     var height = width * aspectRatio
 
                     if (height > availableHeight) {
@@ -322,20 +255,13 @@ object ImageStampProcessor {
                     }
 
                     if (width <= 0f || height <= 0f) {
-                        throw IOException(
-                            "Invalid signature position."
-                        )
+                        throw IOException("Invalid signature position.")
                     }
 
                     canvas.drawBitmap(
                         bitmap,
                         null,
-                        RectF(
-                            left,
-                            top,
-                            left + width,
-                            top + height
-                        ),
+                        RectF(left, top, left + width, top + height),
                         paint
                     )
                 }
@@ -347,18 +273,9 @@ object ImageStampProcessor {
                 outputFile.parentFile?.mkdirs()
 
                 FileOutputStream(outputFile).use { output ->
-                    if (
-                        !result.compress(
-                            Bitmap.CompressFormat.PNG,
-                            100,
-                            output
-                        )
-                    ) {
-                        throw IOException(
-                            "Could not save stamped image."
-                        )
+                    if (!result.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                        throw IOException("Could not save stamped image.")
                     }
-
                     output.flush()
                 }
 
