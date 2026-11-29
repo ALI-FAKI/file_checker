@@ -237,9 +237,6 @@ class RsV4IntegrityManager(
             return false
         }
 
-        // Removed strict equality checks on qrPlacement and signatureMeta due to Float/Double precision.
-
-        // Verify the QR's manifest hash matches the manifest embedded inside the QR.
         val qrStableDigest = computeManifestDigest(payload.integrityManifest)
         if (!payload.manifestSha256.equals(qrStableDigest, ignoreCase = true)) {
             Log.w(
@@ -249,7 +246,6 @@ class RsV4IntegrityManager(
             return false
         }
 
-        // Verify that the final document manifest was signed by the issuer.
         if (!verifyCompletedManifestSignature(manifest, payload)) {
             Log.w(TAG, "Binding failed: final manifest signature invalid")
             return false
@@ -321,13 +317,12 @@ class RsV4IntegrityManager(
     }
 
     // ---------------------------------------------------------
-    // DOCX INTEGRITY
+    // DOCX INTEGRITY (QUARANTINED DIAGNOSTIC & CANONICAL FIX)
     // ---------------------------------------------------------
 
     /**
      * Computes a deterministic hash of a DOCX file's contents, ignoring ZIP metadata
-     * and injected ReceiptShield artifacts. This is required because re-zipping a file
-     * always produces slightly different bytes.
+     * and injected ReceiptShield artifacts.
      */
     fun computeCanonicalDocxHash(
         docxBytes: ByteArray,
@@ -350,7 +345,6 @@ class RsV4IntegrityManager(
         }
 
         val digest = MessageDigest.getInstance("SHA-256")
-        // Sort by name to ensure deterministic order regardless of ZIP entry order
         val sortedNames = reconstructed.keys.sorted()
         for (name in sortedNames) {
             digest.update(name.toByteArray(Charsets.UTF_8))
@@ -362,6 +356,8 @@ class RsV4IntegrityManager(
     fun verifyDocxIntegrity(docxBytes: ByteArray, manifest: IntegrityManifestV4): Boolean {
         return try {
             val entries = unzipEntries(docxBytes)
+            Log.d(TAG, "DOCX verify start: mode=${manifest.stampMode}, entryCount=${entries.size}, artifacts=${manifest.injectedArtifacts.size}")
+
             if (!entries.containsKey("word/document.xml")) {
                 Log.w(TAG, "DOCX integrity failed: document.xml missing")
                 return false
@@ -376,7 +372,7 @@ class RsV4IntegrityManager(
 
             for (artifact in manifest.injectedArtifacts) {
                 if (artifact.identifier.isBlank() || !artifact.digestSha256.matches(Regex("^[0-9a-fA-F]{64}$"))) {
-                    Log.w(TAG, "DOCX integrity failed: invalid artifact")
+                    Log.w(TAG, "DOCX integrity failed: invalid artifact type=${artifact.type}, id=${artifact.identifier}")
                     return false
                 }
 
@@ -388,17 +384,24 @@ class RsV4IntegrityManager(
                     InjectedArtifactType.CONTENT_TYPE,
                     InjectedArtifactType.METADATA_STREAM -> {
                         val partBytes = entries[artifact.identifier] ?: run {
-                            Log.w(TAG, "DOCX integrity failed: artifact missing: ${artifact.identifier}")
+                            Log.w(TAG, "DOCX integrity failed: artifact missing: ${artifact.identifier} (type=${artifact.type})")
                             return false
                         }
-                        if (!sha256(partBytes).equals(artifact.digestSha256, ignoreCase = true)) {
-                            Log.w(TAG, "DOCX integrity failed: artifact hash mismatch: ${artifact.identifier}")
+                        val actualPartDigest = sha256(partBytes)
+                        if (!actualPartDigest.equals(artifact.digestSha256, ignoreCase = true)) {
+                            Log.w(
+                                TAG,
+                                "DOCX integrity failed: artifact hash mismatch: ${artifact.identifier} (expected=${artifact.digestSha256}, actual=$actualPartDigest)"
+                            )
                             return false
                         }
                         injectedNames.add(artifact.identifier)
                         verifiedArtifactTypes.add(artifact.type.name)
                     }
-                    else -> return false
+                    else -> {
+                        Log.w(TAG, "DOCX integrity failed: unsupported artifact type ${artifact.type}")
+                        return false
+                    }
                 }
             }
 
@@ -406,12 +409,13 @@ class RsV4IntegrityManager(
             if ((qrRequired && InjectedArtifactType.QR_IMAGE.name !in verifiedArtifactTypes) ||
                 InjectedArtifactType.RELATIONSHIP.name !in verifiedArtifactTypes ||
                 InjectedArtifactType.CONTENT_TYPE.name !in verifiedArtifactTypes) {
-                Log.w(TAG, "DOCX integrity failed: required artifact records missing")
+                Log.w(
+                    TAG,
+                    "DOCX integrity failed: required artifact records missing (qrRequired=$qrRequired, verifiedTypes=$verifiedArtifactTypes)"
+                )
                 return false
             }
 
-            // Instead of re-zipping and hashing (which fails due to non-deterministic ZIP metadata),
-            // we compute the canonical hash of the extracted contents.
             val strippedDigest = computeCanonicalDocxHash(docxBytes, manifest.injectedArtifacts)
 
             val matches = strippedDigest.equals(
@@ -424,6 +428,8 @@ class RsV4IntegrityManager(
                     TAG,
                     "DOCX original integrity mismatch: expected=${manifest.originalDocSha256}, actual=$strippedDigest"
                 )
+            } else {
+                Log.d(TAG, "DOCX integrity passed: sha256=$strippedDigest")
             }
 
             matches
@@ -483,6 +489,7 @@ class RsV4IntegrityManager(
                 }
             }
         }
+        if (toRemove.isEmpty()) return xmlBytes
         for (node in toRemove) root.removeChild(node)
         return serializeXml(doc)
     }
@@ -508,6 +515,7 @@ class RsV4IntegrityManager(
                 }
             }
         }
+        if (toRemove.isEmpty()) return xmlBytes
         for (node in toRemove) root.removeChild(node)
         return serializeXml(doc)
     }
@@ -531,6 +539,7 @@ class RsV4IntegrityManager(
                 }
             }
         }
+        if (paragraphsToRemove.isEmpty()) return xmlBytes
         for (paragraph in paragraphsToRemove) paragraph.parentNode?.removeChild(paragraph)
         return serializeXml(doc)
     }
