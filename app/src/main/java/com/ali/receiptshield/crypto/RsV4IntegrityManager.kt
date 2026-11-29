@@ -212,26 +212,16 @@ class RsV4IntegrityManager(
             return false
         }
 
-        /*
-         * FIX 1: Removed strict equality checks on qrPlacement and signatureMeta.
-         * Floating-point precision (Double vs Float) causes false negatives here.
-         * The stable hashes and signatures below mathematically prove the binding.
-         */
-
-        /*
-         * FIX 2: Verify the QR's manifest hash matches the manifest embedded inside the QR.
-         * We do not compare it to the *final* manifest because the final manifest 
-         * contains injected artifacts that the QR was generated before knowing.
-         */
+        // Removed strict equality checks on qrPlacement and signatureMeta due to Float/Double precision.
+        
+        // Verify the QR's manifest hash matches the manifest embedded inside the QR.
         val qrStableDigest = computeManifestDigest(payload.integrityManifest)
         if (!payload.manifestSha256.equals(qrStableDigest, ignoreCase = true)) {
             Log.w(TAG, "Binding failed: QR embedded manifest hash mismatch")
             return false
         }
 
-        /*
-         * Verify that the final document manifest was signed by the issuer.
-         */
+        // Verify that the final document manifest was signed by the issuer.
         if (!verifyCompletedManifestSignature(manifest, payload)) {
             Log.w(TAG, "Binding failed: final manifest signature invalid")
             return false
@@ -306,6 +296,41 @@ class RsV4IntegrityManager(
     // DOCX INTEGRITY
     // ---------------------------------------------------------
 
+    /**
+     * Computes a deterministic hash of a DOCX file's contents, ignoring ZIP metadata
+     * and injected ReceiptShield artifacts. This is required because re-zipping a file
+     * always produces slightly different bytes.
+     */
+    fun computeCanonicalDocxHash(
+        docxBytes: ByteArray,
+        artifactsToStrip: List<InjectedArtifactV4> = emptyList()
+    ): String {
+        val entries = unzipEntries(docxBytes)
+        val injectedNames = mutableSetOf(DOCX_MANIFEST_ENTRY)
+        artifactsToStrip.forEach { injectedNames.add(it.identifier) }
+
+        val reconstructed = LinkedHashMap<String, ByteArray>()
+        for ((name, bytes) in entries) {
+            if (name in injectedNames) continue
+
+            when {
+                name.endsWith(".rels") -> reconstructed[name] = cleanRelationshipsXml(bytes, artifactsToStrip)
+                name == "[Content_Types].xml" -> reconstructed[name] = cleanContentTypesXml(bytes, artifactsToStrip)
+                name == "word/document.xml" -> reconstructed[name] = cleanDocumentXmlReceiptShieldNodes(bytes)
+                else -> reconstructed[name] = bytes
+            }
+        }
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        // Sort by name to ensure deterministic order regardless of ZIP entry order
+        val sortedNames = reconstructed.keys.sorted()
+        for (name in sortedNames) {
+            digest.update(name.toByteArray(Charsets.UTF_8))
+            digest.update(reconstructed[name]!!)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     fun verifyDocxIntegrity(docxBytes: ByteArray, manifest: IntegrityManifestV4): Boolean {
         return try {
             val entries = unzipEntries(docxBytes)
@@ -356,21 +381,22 @@ class RsV4IntegrityManager(
                 return false
             }
 
-            val reconstructed = LinkedHashMap<String, ByteArray>()
-            for ((name, bytes) in entries) {
-                if (name in injectedNames || name == DOCX_MANIFEST_ENTRY) continue
-                when {
-                    name.endsWith(".rels") -> reconstructed[name] = cleanRelationshipsXml(bytes, manifest.injectedArtifacts)
-                    name == "[Content_Types].xml" -> reconstructed[name] = cleanContentTypesXml(bytes, manifest.injectedArtifacts)
-                    name == "word/document.xml" -> reconstructed[name] = cleanDocumentXmlReceiptShieldNodes(bytes)
-                    else -> reconstructed[name] = bytes
-                }
+            // Instead of re-zipping and hashing (which fails due to non-deterministic ZIP metadata),
+            // we compute the canonical hash of the extracted contents.
+            val strippedDigest = computeCanonicalDocxHash(docxBytes, manifest.injectedArtifacts)
+
+            val matches = strippedDigest.equals(
+                manifest.originalDocSha256,
+                ignoreCase = true
+            )
+
+            if (!matches) {
+                Log.w(
+                    TAG,
+                    "DOCX original integrity mismatch: expected=${manifest.originalDocSha256}, actual=$strippedDigest"
+                )
             }
 
-            val strippedDocxBytes = zipEntriesToBytes(reconstructed)
-            val matches = sha256(strippedDocxBytes).equals(manifest.originalDocSha256, ignoreCase = true)
-
-            if (!matches) Log.w(TAG, "DOCX original integrity mismatch")
             matches
         } catch (e: Exception) {
             Log.w(TAG, "DOCX integrity failed: ${e.message}", e)
