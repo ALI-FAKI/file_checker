@@ -26,8 +26,6 @@ data class VerificationOutcome(
     val color: Int,
     val isVerified: Boolean,
     val status: VerificationStatus = VerificationStatus.UNSUPPORTED_OR_CORRUPTED_FILE,
-    // FIX 2: Populated only when the failing check is "issuer not trusted".
-    // Used by MainActivity to show the "Trust this issuer" button.
     val untrustedIssuerId: String? = null,
     val untrustedPublicKeyBase64: String? = null
 )
@@ -162,20 +160,36 @@ class VerificationHelper(
                             color = Color.rgb(198, 40, 40),
                             isVerified = false
                         )
-                    
-                    // Crop to the exact QR location for a reliable scan
-                    val cropped = if (manifest.qrPlacement != null) {
-                        documentStampHelper.cropBitmapToPlacement(bitmap, manifest.qrPlacement)
-                    } else {
-                        null
+
+                    // FIXED: Try cropped → full → robust in sequence. Previous
+                    // version gave up after one attempt, causing false negatives
+                    // on images that had been recompressed (WhatsApp, screenshots).
+                    var result: String? = null
+
+                    // Attempt 1: exact crop (fast, precise)
+                    if (manifest.qrPlacement != null) {
+                        val cropped = documentStampHelper.cropBitmapToPlacement(bitmap, manifest.qrPlacement)
+                        if (cropped != null) {
+                            try {
+                                result = securityManager.decodeQRCode(cropped)
+                            } finally {
+                                cropped.recycle()
+                            }
+                        }
                     }
 
-                    try {
-                        securityManager.decodeQRCode(cropped ?: bitmap)
-                    } finally {
-                        if (cropped != null) cropped.recycle()
-                        bitmap.recycle()
+                    // Attempt 2: full image (in case QR moved slightly)
+                    if (result.isNullOrBlank()) {
+                        result = securityManager.decodeQRCode(bitmap)
                     }
+
+                    // Attempt 3: robust center crop (handles camera-like blur)
+                    if (result.isNullOrBlank()) {
+                        result = securityManager.decodeQRCodeRobust(bitmap)
+                    }
+
+                    bitmap.recycle()
+                    result
                 }
                 else -> null
             }
@@ -261,7 +275,6 @@ class VerificationHelper(
             }
 
             if (!documentIntact) {
-                // FIX 5: Make DOCX-specific failure honest about the known limitation
                 val docxFailureNote = if (format == DocumentFormatV4.DOCX) {
                     "\n\nNote: DOCX integrity is best-effort. Microsoft Word and " +
                     "Google Docs re-serialize the XML on every save, which can " +
@@ -310,7 +323,6 @@ class VerificationHelper(
                     """.trimIndent(),
                     color = Color.rgb(245, 124, 0),
                     isVerified = false,
-                    // FIX 2: Return the data MainActivity needs to show the trust button
                     untrustedIssuerId = payload.issuerId,
                     untrustedPublicKeyBase64 = payload.publicKeyBase64
                 )
@@ -334,7 +346,6 @@ class VerificationHelper(
                 RESULT: VERIFIED.
             """.trimIndent()
 
-            // FIX 5: Append DOCX-specific caveat when applicable
             val verifiedFinal = if (format == DocumentFormatV4.DOCX) {
                 "$verifiedBase\n\nNote: DOCX integrity is best-effort. Re-saving this file " +
                 "in Microsoft Word or Google Docs may invalidate the integrity check " +
@@ -361,12 +372,6 @@ class VerificationHelper(
         }
     }
 
-    /**
-     * Direct call to TrustedIssuerRegistry. The previous reflection-based
-     * implementation could silently pick the wrong overload (`isTrusted(payload)`
-     * instead of `isTrustedIssuer(issuerId, publicKey)`) because both names
-     * matched the reflection filter, weakening the trust check.
-     */
     private fun isIssuerTrusted(
         payload: ReceiptPayloadV4,
         registry: TrustedIssuerRegistry
