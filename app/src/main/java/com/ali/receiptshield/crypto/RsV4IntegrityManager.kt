@@ -32,6 +32,14 @@ class RsV4IntegrityManager(
         const val DOCX_MANIFEST_ENTRY = "word/rs_v4_manifest.json"
         const val DOCX_QR_ENTRY = "word/media/receiptshield_qr.png"
 
+        private val IMAGE_FORMATS = setOf(
+            DocumentFormatV4.PNG,
+            DocumentFormatV4.JPG,
+            DocumentFormatV4.JPEG,
+            DocumentFormatV4.WEBP,
+            DocumentFormatV4.BMP
+        )
+
         private val IMAGE_FOOTER_MAGIC =
             "RSV4IMG1".toByteArray(Charsets.US_ASCII)
 
@@ -40,6 +48,11 @@ class RsV4IntegrityManager(
 
         private val PDF_MANIFEST_SUFFIX =
             ":END_RS_V4_MANIFEST%".toByteArray(Charsets.US_ASCII)
+    }
+
+    private fun isSameLogicalFormat(a: DocumentFormatV4, b: DocumentFormatV4): Boolean {
+        if (a in IMAGE_FORMATS && b in IMAGE_FORMATS) return true
+        return a == b
     }
 
     fun sha256(bytes: ByteArray): String = securityManager.sha256Bytes(bytes)
@@ -178,37 +191,49 @@ class RsV4IntegrityManager(
     ): Boolean {
 
         if (payload.version != RECEIPT_VERSION_V4 || manifest.version != RECEIPT_VERSION_V4) {
-            Log.w(TAG, "Binding failed: version mismatch")
+            Log.w(TAG, "Binding failed: version mismatch (payload=${payload.version}, manifest=${manifest.version})")
             return false
         }
 
-        if (expectedFormat != null && (payload.documentFormat != expectedFormat || manifest.documentFormat != expectedFormat)) {
-            Log.w(TAG, "Binding failed: document format mismatch")
+        if (expectedFormat != null &&
+            (!isSameLogicalFormat(payload.documentFormat, expectedFormat) ||
+             !isSameLogicalFormat(manifest.documentFormat, expectedFormat))
+        ) {
+            Log.w(
+                TAG,
+                "Binding failed: document format mismatch (expected=$expectedFormat, payload=${payload.documentFormat}, manifest=${manifest.documentFormat})"
+            )
+            return false
+        }
+
+        if (!isSameLogicalFormat(payload.documentFormat, manifest.documentFormat)) {
+            Log.w(
+                TAG,
+                "Binding failed: payload vs manifest format mismatch (payload=${payload.documentFormat}, manifest=${manifest.documentFormat})"
+            )
             return false
         }
 
         if (payload.receiptId != manifest.receiptId) {
-            Log.w(TAG, "Binding failed: receipt ID mismatch")
-            return false
-        }
-
-        if (payload.documentFormat != manifest.documentFormat) {
-            Log.w(TAG, "Binding failed: document format mismatch")
+            Log.w(TAG, "Binding failed: receipt ID mismatch (payload=${payload.receiptId}, manifest=${manifest.receiptId})")
             return false
         }
 
         if (payload.stampMode != manifest.stampMode) {
-            Log.w(TAG, "Binding failed: stamp mode mismatch")
+            Log.w(TAG, "Binding failed: stamp mode mismatch (payload=${payload.stampMode}, manifest=${manifest.stampMode})")
             return false
         }
 
         if (payload.issuerId != manifest.issuerId) {
-            Log.w(TAG, "Binding failed: issuer ID mismatch")
+            Log.w(TAG, "Binding failed: issuer ID mismatch (payload=${payload.issuerId}, manifest=${manifest.issuerId})")
             return false
         }
 
         if (!payload.originalDocSha256.equals(manifest.originalDocSha256, ignoreCase = true)) {
-            Log.w(TAG, "Binding failed: original document hash mismatch")
+            Log.w(
+                TAG,
+                "Binding failed: original document hash mismatch (payload=${payload.originalDocSha256}, manifest=${manifest.originalDocSha256})"
+            )
             return false
         }
 
@@ -217,7 +242,10 @@ class RsV4IntegrityManager(
         // Verify the QR's manifest hash matches the manifest embedded inside the QR.
         val qrStableDigest = computeManifestDigest(payload.integrityManifest)
         if (!payload.manifestSha256.equals(qrStableDigest, ignoreCase = true)) {
-            Log.w(TAG, "Binding failed: QR embedded manifest hash mismatch")
+            Log.w(
+                TAG,
+                "Binding failed: QR embedded manifest hash mismatch (payload=${payload.manifestSha256}, computed=$qrStableDigest)"
+            )
             return false
         }
 
