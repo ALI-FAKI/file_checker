@@ -20,9 +20,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.ali.receiptshield.crypto.DocumentFormatV4
+import com.ali.receiptshield.crypto.IntegrityManifestV4
 import com.ali.receiptshield.crypto.RECEIPT_VERSION_V4
 import com.ali.receiptshield.crypto.ReceiptKeyManager
 import com.ali.receiptshield.crypto.ReceiptPayloadV4
@@ -90,6 +90,10 @@ class MainActivity : AppCompatActivity() {
     private var pendingIssuer: String = ""
     private var pendingTimestamp: Long = 0L
 
+    // Co-sign state
+    private var lastVerifiedUri: Uri? = null
+    private var lastVerifiedManifest: IntegrityManifestV4? = null
+
     private val dateFormatter by lazy {
         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
     }
@@ -104,12 +108,7 @@ class MainActivity : AppCompatActivity() {
             uri?.let { runVerification(it) }
         }
 
-    /**
-     * LIVE CAMERA SCANNER
-     * Uses zxing-android-embedded's built-in CaptureActivity.
-     * Shows a live preview, auto-detects the QR code, and returns the raw
-     * content string directly (no need to decode a Bitmap afterward).
-     */
+    // LIVE CAMERA SCANNER
     private val qrScannerLauncher =
         registerForActivityResult(ScanContract()) { result ->
             val scannedText = result.contents
@@ -161,10 +160,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             pendingSignaturePlacement = SignaturePlacement(
-                pageIndex = data.getIntExtra(
-                    SignaturePlacementEditorActivity.EXTRA_PAGE_INDEX,
-                    0
-                ),
+                pageIndex = data.getIntExtra(SignaturePlacementEditorActivity.EXTRA_PAGE_INDEX, 0),
                 x = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_X, 0.12f),
                 y = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_Y, 0.78f),
                 width = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_WIDTH, 0.32f)
@@ -209,11 +205,7 @@ class MainActivity : AppCompatActivity() {
             fileHelper = StampFileHelper(this)
             trustedIssuerRegistry = TrustedIssuerRegistry(applicationContext)
 
-            documentStampHelper = DocumentStampHelper(
-                this,
-                securityManager,
-                integrityManager
-            )
+            documentStampHelper = DocumentStampHelper(this, securityManager, integrityManager)
 
             verificationHelper = VerificationHelper(
                 this,
@@ -258,9 +250,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun queryFileSize(uri: Uri): Long {
         return try {
-            contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                pfd.statSize
-            } ?: -1L
+            contentResolver.openFileDescriptor(uri, "r")?.use { pfd -> pfd.statSize } ?: -1L
         } catch (_: Exception) {
             -1L
         }
@@ -273,16 +263,11 @@ class MainActivity : AppCompatActivity() {
             text = "Manage Trusted Issuers"
             isAllCaps = false
             textSize = 14f
-
             setOnClickListener {
                 try {
                     startActivity(Intent(this@MainActivity, IssuerManagementActivity::class.java))
                 } catch (e: Exception) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Unable to open issuer management: ${e.message}",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    Toast.makeText(this@MainActivity, "Unable to open issuer management: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -300,10 +285,7 @@ class MainActivity : AppCompatActivity() {
             val fileName = fileHelper.getFileName(uri)
             val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
 
-            val supported = extension in listOf(
-                "pdf", "docx", "png", "jpg", "jpeg", "webp", "bmp"
-            )
-
+            val supported = extension in listOf("pdf", "docx", "png", "jpg", "jpeg", "webp", "bmp")
             if (!supported) {
                 Toast.makeText(this, "Supported formats: PDF, DOCX and images", Toast.LENGTH_LONG).show()
                 return
@@ -329,7 +311,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun beginStampWorkflow(uri: Uri, extension: String, mode: StampMode) {
         clearPendingWorkflow()
-
         pendingStampUri = uri
         pendingStampExtension = extension
         pendingStampMode = mode
@@ -340,10 +321,7 @@ class MainActivity : AppCompatActivity() {
 
                 val size = queryFileSize(uri)
                 if (size > MAX_FILE_SIZE_BYTES) {
-                    throw Exception(
-                        "File is too large to stamp (max ${MAX_FILE_SIZE_BYTES / 1024 / 1024} MB). " +
-                        "Found ${size / 1024 / 1024} MB."
-                    )
+                    throw Exception("File is too large to stamp (max ${MAX_FILE_SIZE_BYTES / 1024 / 1024} MB).")
                 }
 
                 showLoading(true, "Calculating original document digest...")
@@ -353,15 +331,7 @@ class MainActivity : AppCompatActivity() {
                         ?: throw Exception("Cannot read selected file")
                 }
 
-                if (originalBytes.isEmpty()) {
-                    throw Exception("The selected file is empty")
-                }
-
-                if (originalBytes.size > MAX_FILE_SIZE_BYTES) {
-                    throw Exception(
-                        "File is too large to stamp (max ${MAX_FILE_SIZE_BYTES / 1024 / 1024} MB)."
-                    )
-                }
+                if (originalBytes.isEmpty()) throw Exception("The selected file is empty")
 
                 val hash = withContext(Dispatchers.Default) {
                     if (extension == "docx") {
@@ -525,16 +495,17 @@ class MainActivity : AppCompatActivity() {
         binding.btnVerifyDoc.setOnClickListener { pickFileToVerify.launch("*/*") }
 
         // LIVE CAMERA SCANNER
-        // Opens the built-in zxing CaptureActivity which shows a full-screen
-        // live preview with auto-detection. No external app is launched.
         binding.btnScanQrCamera.setOnClickListener {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.CAMERA), 100)
             } else {
                 launchLiveScanner()
             }
+        }
+
+        // CO-SIGN BUTTON
+        binding.btnCoSign.setOnClickListener {
+            performCoSign()
         }
 
         binding.btnSaveStampedFile.setOnClickListener {
@@ -558,9 +529,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnSaveIssuer.setOnClickListener {
             val entered = binding.etIssuerId.text?.toString().orEmpty()
             val finalIssuer = repository.saveIssuerId(entered)
-
             autoRegisterDeviceKey(finalIssuer)
-
             binding.etIssuerId.setText(finalIssuer)
             updateIssuerBadge(finalIssuer)
             binding.tvIssuerSavedMsg.text = "Saved: $finalIssuer"
@@ -630,15 +599,7 @@ class MainActivity : AppCompatActivity() {
                         ?: throw Exception("Cannot read selected file")
                 }
 
-                if (originalBytes.isEmpty()) {
-                    throw Exception("The selected file is empty")
-                }
-
-                if (originalBytes.size > MAX_FILE_SIZE_BYTES) {
-                    throw Exception(
-                        "File is too large to stamp (max ${MAX_FILE_SIZE_BYTES / 1024 / 1024} MB)."
-                    )
-                }
+                if (originalBytes.isEmpty()) throw Exception("The selected file is empty")
 
                 val formatV4 = DocumentFormatV4.fromFileNameOrMime(fileName, mime)
 
@@ -684,10 +645,7 @@ class MainActivity : AppCompatActivity() {
                 } else null
 
                 val dir = fileHelper.createStampsDirectory()
-                val cleanBase = fileName
-                    .substringBeforeLast('.')
-                    .replace(Regex("[^A-Za-z0-9_-]"), "_")
-
+                val cleanBase = fileName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_")
                 val modeSuffix = when (mode) {
                     StampMode.QR_ONLY -> "QR"
                     StampMode.SIGNATURE_ONLY -> "Signature"
@@ -704,27 +662,15 @@ class MainActivity : AppCompatActivity() {
 
                     if (mode.includesQr) {
                         val provisionalManifest = integrityManager.buildManifest(
-                            receiptId = receiptId,
-                            documentFormat = DocumentFormatV4.PDF,
-                            stampMode = stampModeV4,
-                            originalDocSha256 = originalHash,
-                            issuerId = issuer,
-                            qrPlacement = qrPlacementMeta,
-                            signatureMeta = signatureMeta,
-                            injectedArtifacts = emptyList(),
-                            createdAtMillis = timestamp
+                            receiptId = receiptId, documentFormat = DocumentFormatV4.PDF, stampMode = stampModeV4,
+                            originalDocSha256 = originalHash, issuerId = issuer, qrPlacement = qrPlacementMeta,
+                            signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp
                         )
 
                         val payloadV4 = securityManager.createStampV4(
-                            receiptId = receiptId,
-                            documentFormat = DocumentFormatV4.PDF,
-                            stampMode = stampModeV4,
-                            integrityManifest = provisionalManifest,
-                            originalDocSha256 = originalHash,
-                            issuerId = issuer,
-                            qrPlacement = qrPlacementMeta,
-                            signatureMeta = signatureMeta,
-                            timestampMillis = timestamp
+                            receiptId = receiptId, documentFormat = DocumentFormatV4.PDF, stampMode = stampModeV4,
+                            integrityManifest = provisionalManifest, originalDocSha256 = originalHash, issuerId = issuer,
+                            qrPlacement = qrPlacementMeta, signatureMeta = signatureMeta, timestampMillis = timestamp
                         )
                         payloadSerialized = payloadV4.toQrJsonString()
                         qrBitmap = withContext(Dispatchers.Default) {
@@ -734,16 +680,10 @@ class MainActivity : AppCompatActivity() {
 
                     withContext(Dispatchers.IO) {
                         documentStampHelper.stampPdfV4(
-                            originalBytes = originalBytes,
-                            receiptId = receiptId,
-                            originalDocSha256 = originalHash,
-                            issuerId = issuer,
-                            stampMode = stampModeV4,
-                            qrBitmap = qrBitmap,
-                            qrPlacement = if (mode.includesQr) qrPlacement else null,
-                            signature = documentSignature,
-                            signatureMeta = signatureMeta,
-                            outputFile = outputFile
+                            originalBytes = originalBytes, receiptId = receiptId, originalDocSha256 = originalHash,
+                            issuerId = issuer, stampMode = stampModeV4, qrBitmap = qrBitmap,
+                            qrPlacement = if (mode.includesQr) qrPlacement else null, signature = documentSignature,
+                            signatureMeta = signatureMeta, outputFile = outputFile
                         )
                     }
 
@@ -757,11 +697,7 @@ class MainActivity : AppCompatActivity() {
                         val sigFile = File(cacheDir, "rs_v4_docx_sig_${System.currentTimeMillis()}.docx")
                         try {
                             withContext(Dispatchers.IO) {
-                                DocxSignatureProcessor.stampDocxWithSignature(
-                                    originalBytes,
-                                    documentSignature!!,
-                                    sigFile
-                                )
+                                DocxSignatureProcessor.stampDocxWithSignature(originalBytes, documentSignature!!, sigFile)
                                 sigFile.readBytes()
                             }
                         } finally {
@@ -771,27 +707,15 @@ class MainActivity : AppCompatActivity() {
 
                     if (mode.includesQr) {
                         val provisionalManifest = integrityManager.buildManifest(
-                            receiptId = receiptId,
-                            documentFormat = DocumentFormatV4.DOCX,
-                            stampMode = stampModeV4,
-                            originalDocSha256 = originalHash,
-                            issuerId = issuer,
-                            qrPlacement = qrPlacementMeta,
-                            signatureMeta = signatureMeta,
-                            injectedArtifacts = emptyList(),
-                            createdAtMillis = timestamp
+                            receiptId = receiptId, documentFormat = DocumentFormatV4.DOCX, stampMode = stampModeV4,
+                            originalDocSha256 = originalHash, issuerId = issuer, qrPlacement = qrPlacementMeta,
+                            signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp
                         )
 
                         val payloadV4 = securityManager.createStampV4(
-                            receiptId = receiptId,
-                            documentFormat = DocumentFormatV4.DOCX,
-                            stampMode = stampModeV4,
-                            integrityManifest = provisionalManifest,
-                            originalDocSha256 = originalHash,
-                            issuerId = issuer,
-                            qrPlacement = qrPlacementMeta,
-                            signatureMeta = signatureMeta,
-                            timestampMillis = timestamp
+                            receiptId = receiptId, documentFormat = DocumentFormatV4.DOCX, stampMode = stampModeV4,
+                            integrityManifest = provisionalManifest, originalDocSha256 = originalHash, issuerId = issuer,
+                            qrPlacement = qrPlacementMeta, signatureMeta = signatureMeta, timestampMillis = timestamp
                         )
                         payloadSerialized = payloadV4.toQrJsonString()
                         qrBitmap = withContext(Dispatchers.Default) {
@@ -801,14 +725,9 @@ class MainActivity : AppCompatActivity() {
 
                     withContext(Dispatchers.IO) {
                         documentStampHelper.stampDocxV4(
-                            originalBytes = docxInputBytes,
-                            receiptId = receiptId,
-                            originalDocSha256 = originalHash,
-                            issuerId = issuer,
-                            stampMode = stampModeV4,
-                            qrBitmap = qrBitmap,
-                            qrPlacement = if (mode.includesQr) qrPlacement else null,
-                            signatureMeta = signatureMeta,
+                            originalBytes = docxInputBytes, receiptId = receiptId, originalDocSha256 = originalHash,
+                            issuerId = issuer, stampMode = stampModeV4, qrBitmap = qrBitmap,
+                            qrPlacement = if (mode.includesQr) qrPlacement else null, signatureMeta = signatureMeta,
                             outputFile = outputFile
                         )
                     }
@@ -830,27 +749,15 @@ class MainActivity : AppCompatActivity() {
 
                         if (mode.includesQr) {
                             val provisionalManifest = integrityManager.buildManifest(
-                                receiptId = receiptId,
-                                documentFormat = formatV4,
-                                stampMode = stampModeV4,
-                                originalDocSha256 = originalHash,
-                                issuerId = issuer,
-                                qrPlacement = qrPlacementMeta,
-                                signatureMeta = signatureMeta,
-                                injectedArtifacts = emptyList(),
-                                createdAtMillis = timestamp
+                                receiptId = receiptId, documentFormat = formatV4, stampMode = stampModeV4,
+                                originalDocSha256 = originalHash, issuerId = issuer, qrPlacement = qrPlacementMeta,
+                                signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp
                             )
 
                             val payloadV4 = securityManager.createStampV4(
-                                receiptId = receiptId,
-                                documentFormat = formatV4,
-                                stampMode = stampModeV4,
-                                integrityManifest = provisionalManifest,
-                                originalDocSha256 = originalHash,
-                                issuerId = issuer,
-                                qrPlacement = qrPlacementMeta,
-                                signatureMeta = signatureMeta,
-                                timestampMillis = timestamp
+                                receiptId = receiptId, documentFormat = formatV4, stampMode = stampModeV4,
+                                integrityManifest = provisionalManifest, originalDocSha256 = originalHash, issuerId = issuer,
+                                qrPlacement = qrPlacementMeta, signatureMeta = signatureMeta, timestampMillis = timestamp
                             )
                             payloadSerialized = payloadV4.toQrJsonString()
                             qrBitmap = withContext(Dispatchers.Default) {
@@ -859,22 +766,14 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         val configuration = StampConfiguration(
-                            mode = mode,
-                            qrPlacement = qrPlacement,
-                            signature = documentSignature
+                            mode = mode, qrPlacement = qrPlacement, signature = documentSignature
                         )
 
                         withContext(Dispatchers.IO) {
                             ImageStampProcessor.stampImageV4(
-                                originalImage = sourceFile,
-                                qrBitmap = qrBitmap,
-                                configuration = configuration,
-                                receiptId = receiptId,
-                                originalDocSha256 = originalHash,
-                                issuerId = issuer,
-                                outputFile = outputFile,
-                                securityManager = securityManager,
-                                integrityManager = integrityManager
+                                originalImage = sourceFile, qrBitmap = qrBitmap, configuration = configuration,
+                                receiptId = receiptId, originalDocSha256 = originalHash, issuerId = issuer,
+                                outputFile = outputFile, securityManager = securityManager, integrityManager = integrityManager
                             )
                         }
                     } finally {
@@ -891,20 +790,14 @@ class MainActivity : AppCompatActivity() {
 
                 repository.saveRecord(
                     StampedRecord(
-                        displayName = fileName,
-                        outputFilePath = outputFile.absolutePath,
-                        mimeType = outputMime,
-                        isDocumentStamp = isDocumentStamp,
-                        hash = originalHash,
-                        issuerId = issuer,
-                        timestamp = timestamp,
-                        payloadSerialized = payloadSerialized
+                        displayName = fileName, outputFilePath = outputFile.absolutePath, mimeType = outputMime,
+                        isDocumentStamp = isDocumentStamp, hash = originalHash, issuerId = issuer,
+                        timestamp = timestamp, payloadSerialized = payloadSerialized
                     )
                 )
 
                 latestOutputFile = outputFile
                 latestMimeType = outputMime
-
                 binding.fileActionsRow.visibility = View.VISIBLE
                 binding.tvStatus.setTextColor(Color.parseColor("#0F9D58"))
 
@@ -914,14 +807,7 @@ class MainActivity : AppCompatActivity() {
                     StampMode.QR_AND_SIGNATURE -> "QR Code + Signature ($RECEIPT_VERSION_V4)"
                 }
 
-                binding.tvStatus.text =
-                    "Stamp Processed!\n\n" +
-                    "File: $fileName\n" +
-                    "Output: ${outputFile.name}\n" +
-                    "Mode: $modeDescription\n" +
-                    "Issuer: $issuer\n" +
-                    "Date: ${dateFormatter.format(Date(timestamp))}\n" +
-                    "SHA-256: ${originalHash.take(24)}..."
+                binding.tvStatus.text = "Stamp Processed!\n\nFile: $fileName\nOutput: ${outputFile.name}\nMode: $modeDescription\nIssuer: $issuer\nDate: ${dateFormatter.format(Date(timestamp))}\nSHA-256: ${originalHash.take(24)}..."
 
                 renderStampedFiles()
                 showLoading(false, null)
@@ -943,6 +829,7 @@ class MainActivity : AppCompatActivity() {
             binding.tvVerifyStatus.text = "Running $RECEIPT_VERSION_V4 integrity and binding checks..."
             binding.btnTrustIssuer.visibility = View.GONE
             binding.btnTrustIssuer.setOnClickListener(null)
+            binding.btnCoSign.visibility = View.GONE
 
             try {
                 val fileName = fileHelper.getFileName(fileUri)
@@ -951,6 +838,30 @@ class MainActivity : AppCompatActivity() {
                 binding.progressBar.visibility = View.GONE
                 binding.tvVerifyStatus.setTextColor(outcome.color)
                 binding.tvVerifyStatus.text = "${outcome.title}\n\n${outcome.message}"
+
+                // CO-SIGN LOGIC
+                if (outcome.isVerified) {
+                    val fileBytes = withContext(Dispatchers.IO) {
+                        contentResolver.openInputStream(fileUri)?.use { it.readBytes() }
+                    }
+                    
+                    if (fileBytes != null) {
+                        val format = DocumentFormatV4.fromFileNameOrMime(fileName, contentResolver.getType(fileUri))
+                        val manifest = when (format) {
+                            DocumentFormatV4.PDF -> integrityManager.extractManifestFromPdfBytes(fileBytes)
+                            DocumentFormatV4.DOCX -> integrityManager.extractManifestFromDocxBytes(fileBytes)
+                            DocumentFormatV4.PNG, DocumentFormatV4.JPG, DocumentFormatV4.JPEG, DocumentFormatV4.WEBP, DocumentFormatV4.BMP -> integrityManager.extractManifestAndCleanImageBytes(fileBytes)?.second
+                            else -> null
+                        }
+
+                        if (manifest != null) {
+                            lastVerifiedUri = fileUri
+                            lastVerifiedManifest = manifest
+                            binding.btnCoSign.visibility = View.VISIBLE
+                            binding.btnCoSign.text = "Co-Sign as ${repository.getIssuerId()}"
+                        }
+                    }
+                }
 
                 val issuerId = outcome.untrustedIssuerId
                 val publicKey = outcome.untrustedPublicKeyBase64
@@ -961,18 +872,10 @@ class MainActivity : AppCompatActivity() {
                     binding.btnTrustIssuer.setOnClickListener {
                         val registered = trustedIssuerRegistry.registerIssuer(issuerId, publicKey)
                         if (registered) {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Issuer trusted — re-verifying…",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            Toast.makeText(this@MainActivity, "Issuer trusted — re-verifying…", Toast.LENGTH_SHORT).show()
                             runVerification(fileUri)
                         } else {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Could not register issuer (invalid public key).",
-                                Toast.LENGTH_LONG
-                            ).show()
+                            Toast.makeText(this@MainActivity, "Could not register issuer (invalid public key).", Toast.LENGTH_LONG).show()
                         }
                     }
                 }
@@ -984,12 +887,69 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * LIVE CAMERA VERIFICATION
-     * The zxing live scanner already returns the raw QR content string,
-     * so we skip the image-decoding step entirely. Much faster and more
-     * reliable than the old TakePicture photo-then-decode flow.
-     */
+    private fun performCoSign() {
+        val uri = lastVerifiedUri
+        val manifest = lastVerifiedManifest
+
+        if (uri == null || manifest == null) {
+            Toast.makeText(this, "No verified document loaded to co-sign.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        lifecycleScope.launch {
+            binding.progressBar.visibility = View.VISIBLE
+            binding.btnCoSign.visibility = View.GONE
+
+            try {
+                val fileName = fileHelper.getFileName(uri)
+                val fileBytes = withContext(Dispatchers.IO) {
+                    contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw Exception("Cannot read file")
+                }
+
+                val format = DocumentFormatV4.fromFileNameOrMime(fileName, contentResolver.getType(uri))
+
+                // 1. Sign the existing manifest with our key
+                val newManifest = withContext(Dispatchers.Default) {
+                    securityManager.signFinalManifestV4(manifest)
+                }
+
+                // 2. Embed the new manifest into the file
+                val updatedBytes = withContext(Dispatchers.IO) {
+                    when (format) {
+                        DocumentFormatV4.PDF -> integrityManager.updateManifestInPdfBytes(fileBytes, newManifest)
+                        DocumentFormatV4.DOCX -> integrityManager.updateManifestInDocxBytes(fileBytes, newManifest)
+                        DocumentFormatV4.PNG, DocumentFormatV4.JPG, DocumentFormatV4.JPEG, DocumentFormatV4.WEBP, DocumentFormatV4.BMP -> 
+                            integrityManager.updateManifestInImageBytes(fileBytes, newManifest)
+                        else -> throw Exception("Unsupported format for co-signing")
+                    }
+                }
+
+                // 3. Save the file
+                val cleanBase = fileName.substringBeforeLast('.')
+                val outputFile = File(fileHelper.createStampsDirectory(), "${cleanBase}_CoSigned_${System.currentTimeMillis()}.${fileName.substringAfterLast('.')}")
+                
+                withContext(Dispatchers.IO) {
+                    outputFile.writeBytes(updatedBytes)
+                }
+
+                binding.progressBar.visibility = View.GONE
+                Toast.makeText(
+                    this@MainActivity,
+                    "Successfully co-signed! Saved to: ${outputFile.name}",
+                    Toast.LENGTH_LONG
+                ).show()
+
+                // Re-verify the newly co-signed file
+                runVerification(Uri.fromFile(outputFile))
+
+            } catch (e: Exception) {
+                binding.progressBar.visibility = View.GONE
+                binding.btnCoSign.visibility = View.VISIBLE
+                Toast.makeText(this@MainActivity, "Co-Sign failed: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun processScannedQrContent(payloadString: String) {
         lifecycleScope.launch {
             binding.progressBar.visibility = View.VISIBLE
@@ -997,6 +957,7 @@ class MainActivity : AppCompatActivity() {
             binding.tvVerifyStatus.text = "Checking $RECEIPT_VERSION_V4 signature and issuer trust..."
             binding.btnTrustIssuer.visibility = View.GONE
             binding.btnTrustIssuer.setOnClickListener(null)
+            binding.btnCoSign.visibility = View.GONE
 
             try {
                 val payload = ReceiptPayloadV4.fromQrJsonString(payloadString)
@@ -1004,8 +965,7 @@ class MainActivity : AppCompatActivity() {
                 if (payload == null) {
                     binding.progressBar.visibility = View.GONE
                     binding.tvVerifyStatus.setTextColor(Color.RED)
-                    binding.tvVerifyStatus.text =
-                        "UNSUPPORTED OR INVALID QR PAYLOAD\n\nOnly $RECEIPT_VERSION_V4 payloads are accepted."
+                    binding.tvVerifyStatus.text = "UNSUPPORTED OR INVALID QR PAYLOAD\n\nOnly $RECEIPT_VERSION_V4 payloads are accepted."
                     return@launch
                 }
 
@@ -1071,18 +1031,10 @@ class MainActivity : AppCompatActivity() {
                         binding.btnTrustIssuer.setOnClickListener {
                             val ok = trustedIssuerRegistry.registerIssuer(camIssuerId, camPublicKey)
                             if (ok) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Issuer trusted. Scan again to re-verify.",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                Toast.makeText(this@MainActivity, "Issuer trusted. Scan again to re-verify.", Toast.LENGTH_LONG).show()
                                 binding.btnTrustIssuer.visibility = View.GONE
                             } else {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Could not register issuer.",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                Toast.makeText(this@MainActivity, "Could not register issuer.", Toast.LENGTH_LONG).show()
                             }
                         }
                     }
@@ -1138,37 +1090,23 @@ class MainActivity : AppCompatActivity() {
                 else -> "QR-enabled ($RECEIPT_VERSION_V4)"
             }
 
-            val typeLabel = if (record.isDocumentStamp) {
-                "Document • $modeLabel"
-            } else {
-                "Image • $modeLabel"
-            }
+            val typeLabel = if (record.isDocumentStamp) "Document • $modeLabel" else "Image • $modeLabel"
 
             val metaTv = TextView(this).apply {
-                text =
-                    "$typeLabel • ${if (fileExists) outFile.name else "Unavailable"}\n" +
-                    "Issuer: ${record.issuerId} • " +
-                    "${dateFormatter.format(Date(record.timestamp))}\n" +
-                    "SHA-256: ${record.hash.take(20)}..."
+                text = "$typeLabel • ${if (fileExists) outFile.name else "Unavailable"}\nIssuer: ${record.issuerId} • ${dateFormatter.format(Date(record.timestamp))}\nSHA-256: ${record.hash.take(20)}..."
                 setTextColor(Color.parseColor("#5F6368"))
                 textSize = 12f
                 setPadding(0, 8, 0, 12)
             }
 
-            val actionsRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
+            val actionsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
             val openBtn = MaterialButton(this).apply {
                 text = "Open File"
                 isAllCaps = false
                 textSize = 12f
                 isEnabled = fileExists
-                layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    1f
-                ).apply { marginEnd = 8 }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 }
                 setOnClickListener { openFile(outFile, record.mimeType) }
             }
 
@@ -1177,11 +1115,7 @@ class MainActivity : AppCompatActivity() {
                 isAllCaps = false
                 textSize = 12f
                 isEnabled = fileExists
-                layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    1f
-                ).apply { marginEnd = 8 }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 }
                 setOnClickListener { saveFile(outFile, record.mimeType) }
             }
 
@@ -1190,11 +1124,7 @@ class MainActivity : AppCompatActivity() {
                 isAllCaps = false
                 textSize = 12f
                 isEnabled = fileExists
-                layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    1f
-                )
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener { shareFile(outFile, record.mimeType) }
             }
 
@@ -1212,12 +1142,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openFile(file: File, mimeType: String) {
         try {
-            startActivity(
-                Intent.createChooser(
-                    fileHelper.buildOpenIntent(file, mimeType),
-                    "Open File"
-                )
-            )
+            startActivity(Intent.createChooser(fileHelper.buildOpenIntent(file, mimeType), "Open File"))
         } catch (_: Exception) {
             Toast.makeText(this, "No app found to open this file type", Toast.LENGTH_SHORT).show()
         }
@@ -1225,12 +1150,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun shareFile(file: File, mimeType: String) {
         try {
-            startActivity(
-                Intent.createChooser(
-                    fileHelper.buildShareIntent(file, mimeType),
-                    "Share File"
-                )
-            )
+            startActivity(Intent.createChooser(fileHelper.buildShareIntent(file, mimeType), "Share File"))
         } catch (e: Exception) {
             Toast.makeText(this, "Share failed: ${e.message}", Toast.LENGTH_SHORT).show()
         }
@@ -1242,17 +1162,9 @@ class MainActivity : AppCompatActivity() {
                 val savedLocation = withContext(Dispatchers.IO) {
                     fileHelper.saveToDevice(file, mimeType)
                 }
-                Toast.makeText(
-                    this@MainActivity,
-                    "Saved to $savedLocation",
-                    Toast.LENGTH_LONG
-                ).show()
+                Toast.makeText(this@MainActivity, "Saved to $savedLocation", Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                Toast.makeText(
-                    this@MainActivity,
-                    "Save failed: ${e.message}",
-                    Toast.LENGTH_SHORT
-                ).show()
+                Toast.makeText(this@MainActivity, "Save failed: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
