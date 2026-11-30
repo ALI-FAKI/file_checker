@@ -48,6 +48,8 @@ import com.ali.receiptshield.signature.SignaturePlacement
 import com.ali.receiptshield.signature.SignaturePlacementEditorActivity
 import com.ali.receiptshield.verification.VerificationHelper
 import com.google.android.material.button.MaterialButton
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -88,8 +90,6 @@ class MainActivity : AppCompatActivity() {
     private var pendingIssuer: String = ""
     private var pendingTimestamp: Long = 0L
 
-    private var cameraPhotoUri: Uri? = null
-
     private val dateFormatter by lazy {
         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
     }
@@ -104,13 +104,19 @@ class MainActivity : AppCompatActivity() {
             uri?.let { runVerification(it) }
         }
 
-    private val takePictureLauncher =
-        registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
-            val uri = cameraPhotoUri
-            if (success && uri != null) {
-                processCameraScan(uri)
+    /**
+     * LIVE CAMERA SCANNER
+     * Uses zxing-android-embedded's built-in CaptureActivity.
+     * Shows a live preview, auto-detects the QR code, and returns the raw
+     * content string directly (no need to decode a Bitmap afterward).
+     */
+    private val qrScannerLauncher =
+        registerForActivityResult(ScanContract()) { result ->
+            val scannedText = result.contents
+            if (scannedText.isNullOrBlank()) {
+                Toast.makeText(this, "Scan cancelled", Toast.LENGTH_SHORT).show()
             } else {
-                Toast.makeText(this, "Camera cancelled", Toast.LENGTH_SHORT).show()
+                processScannedQrContent(scannedText)
             }
         }
 
@@ -518,17 +524,16 @@ class MainActivity : AppCompatActivity() {
         binding.btnCreateStamp.setOnClickListener { pickFileForStamp.launch("*/*") }
         binding.btnVerifyDoc.setOnClickListener { pickFileToVerify.launch("*/*") }
 
+        // LIVE CAMERA SCANNER
+        // Opens the built-in zxing CaptureActivity which shows a full-screen
+        // live preview with auto-detection. No external app is launched.
         binding.btnScanQrCamera.setOnClickListener {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
                 requestPermissions(arrayOf(Manifest.permission.CAMERA), 100)
             } else {
-                try {
-                    val photoFile = File(cacheDir, "rs_camera_${System.currentTimeMillis()}.jpg")
-                    cameraPhotoUri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", photoFile)
-                    takePictureLauncher.launch(cameraPhotoUri)
-                } catch (e: Exception) {
-                    Toast.makeText(this, "Could not open camera: ${e.message}", Toast.LENGTH_LONG).show()
-                }
+                launchLiveScanner()
             }
         }
 
@@ -566,6 +571,32 @@ class MainActivity : AppCompatActivity() {
             repository.clearRecords()
             renderStampedFiles()
             Toast.makeText(this, "Stamped files list cleared", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun launchLiveScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Align the ReceiptShield QR code inside the frame")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+            setBarcodeImageEnabled(false)
+        }
+        qrScannerLauncher.launch(options)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 100) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                launchLiveScanner()
+            } else {
+                Toast.makeText(this, "Camera permission is required to scan QR codes", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -953,49 +984,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun processCameraScan(imageUri: Uri) {
+    /**
+     * LIVE CAMERA VERIFICATION
+     * The zxing live scanner already returns the raw QR content string,
+     * so we skip the image-decoding step entirely. Much faster and more
+     * reliable than the old TakePicture photo-then-decode flow.
+     */
+    private fun processScannedQrContent(payloadString: String) {
         lifecycleScope.launch {
             binding.progressBar.visibility = View.VISIBLE
             binding.tvVerifyStatus.setTextColor(Color.parseColor("#3C4043"))
-            binding.tvVerifyStatus.text = "Loading high-resolution photo and scanning QR code..."
+            binding.tvVerifyStatus.text = "Checking $RECEIPT_VERSION_V4 signature and issuer trust..."
             binding.btnTrustIssuer.visibility = View.GONE
             binding.btnTrustIssuer.setOnClickListener(null)
 
             try {
-                val bitmap = withContext(Dispatchers.IO) {
-                    contentResolver.openInputStream(imageUri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream)
-                    }
-                }
-
-                if (bitmap == null) {
-                    binding.progressBar.visibility = View.GONE
-                    binding.tvVerifyStatus.setTextColor(Color.RED)
-                    binding.tvVerifyStatus.text = "Could not load the captured image."
-                    return@launch
-                }
-
-                val payloadString = withContext(Dispatchers.Default) {
-                    val result = securityManager.decodeQRCodeRobust(bitmap)
-                    bitmap.recycle()
-                    result
-                }
-
-                if (payloadString.isNullOrBlank()) {
-                    binding.progressBar.visibility = View.GONE
-                    binding.tvVerifyStatus.setTextColor(Color.RED)
-                    binding.tvVerifyStatus.text = "No $RECEIPT_VERSION_V4 QR code found in the photo. Try getting closer to the code."
-                    return@launch
-                }
-
-                val payload = try {
-                    ReceiptPayloadV4.fromQrJsonString(payloadString)
-                } catch (_: Exception) { null }
+                val payload = ReceiptPayloadV4.fromQrJsonString(payloadString)
 
                 if (payload == null) {
                     binding.progressBar.visibility = View.GONE
                     binding.tvVerifyStatus.setTextColor(Color.RED)
-                    binding.tvVerifyStatus.text = "UNSUPPORTED OR INVALID QR PAYLOAD\n\nOnly $RECEIPT_VERSION_V4 payloads are accepted."
+                    binding.tvVerifyStatus.text =
+                        "UNSUPPORTED OR INVALID QR PAYLOAD\n\nOnly $RECEIPT_VERSION_V4 payloads are accepted."
                     return@launch
                 }
 
@@ -1034,7 +1044,7 @@ class MainActivity : AppCompatActivity() {
                         Issuer ID: ${payload.issuerId}
                         Issued: ${dateFormatter.format(Date(payload.timestampMillis))}
 
-                        Camera scan verified the $RECEIPT_VERSION_V4 QR signature and issuer trust.
+                        Live scan verified the $RECEIPT_VERSION_V4 QR signature and issuer trust.
                         Document content integrity requires selecting the document file via Pick File to Verify.
                     """.trimIndent()
                 } else {
@@ -1050,9 +1060,7 @@ class MainActivity : AppCompatActivity() {
                         The $RECEIPT_VERSION_V4 signature is valid, but this issuer's
                         public key is not registered as trusted on this device.
 
-                        Tap "Trust Issuer" below to add this key and re-verify.
-
-                        Camera scanning alone also does not verify document integrity.
+                        Tap "Trust Issuer" below to add this key.
                     """.trimIndent()
 
                     val camIssuerId = payload.issuerId
@@ -1065,7 +1073,7 @@ class MainActivity : AppCompatActivity() {
                             if (ok) {
                                 Toast.makeText(
                                     this@MainActivity,
-                                    "Issuer trusted. Tap 'Scan QR with Camera' again to re-verify.",
+                                    "Issuer trusted. Scan again to re-verify.",
                                     Toast.LENGTH_LONG
                                 ).show()
                                 binding.btnTrustIssuer.visibility = View.GONE
