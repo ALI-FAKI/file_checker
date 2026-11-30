@@ -173,6 +173,73 @@ class RsV4IntegrityManager(
     }
 
     // ---------------------------------------------------------
+    // CO-SIGNING: UPDATE EXISTING MANIFEST
+    // ---------------------------------------------------------
+
+    /**
+     * Replaces the existing PDF manifest with a new (co-signed) manifest.
+     * Strips the old marker block from the end of the PDF and re-embeds the new one.
+     */
+    fun updateManifestInPdfBytes(
+        pdfBytes: ByteArray,
+        newManifest: IntegrityManifestV4
+    ): ByteArray {
+        val fullText = String(pdfBytes, Charsets.ISO_8859_1)
+        val prefixStr = String(PDF_MANIFEST_PREFIX, Charsets.US_ASCII)
+        val suffixStr = String(PDF_MANIFEST_SUFFIX, Charsets.US_ASCII)
+
+        val startIdx = fullText.lastIndexOf(prefixStr)
+        if (startIdx == -1) {
+            return embedManifestInPdfBytes(pdfBytes, newManifest)
+        }
+
+        val endIdx = fullText.indexOf(suffixStr, startIndex = startIdx)
+        if (endIdx == -1) {
+            return embedManifestInPdfBytes(pdfBytes, newManifest)
+        }
+
+        val cleanPdfBytes = pdfBytes.copyOfRange(0, startIdx)
+        return embedManifestInPdfBytes(cleanPdfBytes, newManifest)
+    }
+
+    /**
+     * Replaces the existing DOCX manifest entry with a new (co-signed) manifest.
+     * Does not alter any other ZIP entry, preserving canonical hashing.
+     */
+    fun updateManifestInDocxBytes(
+        docxBytes: ByteArray,
+        newManifest: IntegrityManifestV4
+    ): ByteArray {
+        val entries = unzipEntries(docxBytes)
+        entries[DOCX_MANIFEST_ENTRY] = newManifest.toCanonicalBytes()
+
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            for ((name, bytes) in entries) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(bytes)
+                zip.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Replaces the trailing manifest in a stamped image with a new (co-signed) manifest.
+     * Reuses the image's clean pixel bytes so visual integrity is preserved.
+     */
+    fun updateManifestInImageBytes(
+        imageBytes: ByteArray,
+        newManifest: IntegrityManifestV4
+    ): ByteArray {
+        val extracted = extractManifestAndCleanImageBytes(imageBytes)
+        if (extracted != null) {
+            return embedManifestInImageBytes(extracted.first, newManifest)
+        }
+        return embedManifestInImageBytes(imageBytes, newManifest)
+    }
+
+    // ---------------------------------------------------------
     // QR PAYLOAD AND MANIFEST BINDING
     // ---------------------------------------------------------
 
@@ -260,12 +327,9 @@ class RsV4IntegrityManager(
         artifactsToStrip: List<InjectedArtifactV4> = emptyList()
     ): String {
         val entries = unzipEntries(docxBytes)
-        
-        // FIX: We only skip files that are completely NEW (like the QR image and the manifest).
-        // We DO NOT skip .rels or [Content_Types].xml because they existed in the original file
-        // and we must clean them, not remove them entirely.
+
         val addedNames = mutableSetOf(DOCX_MANIFEST_ENTRY)
-        artifactsToStrip.forEach { 
+        artifactsToStrip.forEach {
             if (it.type == InjectedArtifactType.QR_IMAGE || it.type == InjectedArtifactType.SIGNATURE_IMAGE) {
                 addedNames.add(it.identifier)
             }
@@ -328,8 +392,7 @@ class RsV4IntegrityManager(
         return try {
             if (bitmap.width <= 0 || bitmap.height <= 0) return false
             val actualDigest = sha256(cleanImageBytes)
-            val matches = actualDigest.equals(expectedStampedArtifact.digestSha256, ignoreCase = true)
-            matches
+            actualDigest.equals(expectedStampedArtifact.digestSha256, ignoreCase = true)
         } finally {
             bitmap.recycle()
         }
@@ -348,16 +411,14 @@ class RsV4IntegrityManager(
 
     private fun cleanContentTypesXml(xmlBytes: ByteArray): ByteArray {
         val xmlStr = String(xmlBytes, Charsets.UTF_8)
-        // Remove the png default content type added by our stamper
         return xmlStr.replace(Regex("""<Default\s+Extension="png"\s+ContentType="image/png"\s*/>"""), "").toByteArray(Charsets.UTF_8)
     }
 
     private fun cleanDocumentXmlReceiptShieldNodes(xmlBytes: ByteArray): ByteArray {
         val xmlStr = String(xmlBytes, Charsets.UTF_8)
-        
-        // Match the exact <w:p> paragraph block that contains our QR Code name
+
         val regex = Regex(
-            """<w:p\b[^>]*>(?:(?!</w:p>).)*?name="ReceiptShield QR Code"(?:(?!</w:p>).)*?</w:p>""", 
+            """<w:p\b[^>]*>(?:(?!</w:p>).)*?name="ReceiptShield QR Code"(?:(?!</w:p>).)*?</w:p>""",
             setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
         )
         return xmlStr.replace(regex, "").toByteArray(Charsets.UTF_8)
