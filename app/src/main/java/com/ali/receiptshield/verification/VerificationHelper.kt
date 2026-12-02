@@ -98,16 +98,26 @@ class VerificationHelper(
             }
 
             if (manifest == null || manifest.version != RECEIPT_VERSION_V4) {
+                val helpText = if (format in listOf(
+                        DocumentFormatV4.PNG,
+                        DocumentFormatV4.JPG,
+                        DocumentFormatV4.JPEG,
+                        DocumentFormatV4.WEBP,
+                        DocumentFormatV4.BMP
+                    )
+                ) {
+                    "\n\nTIP: If this is a screenshot of a QR code, please use the 'Scan QR with Camera' button on the Verify screen instead."
+                } else ""
+
                 return@withContext outcome(
                     status = VerificationStatus.INTEGRITY_MANIFEST_MISSING_OR_INVALID,
-                    title = "INTEGRITY MANIFEST MISSING OR INVALID",
+                    title = "INTEGRITY MANIFEST MISSING",
                     message = """
                         No valid $RECEIPT_VERSION_V4 integrity manifest was found in this file.
 
                         File: $fileName
 
-                        Legacy receipt versions (RS_V1–RS_V3) and unsigned/unmanifested files
-                        are not accepted under $RECEIPT_VERSION_V4.
+                        This usually means the file was saved as a screenshot, or edited in a way that stripped the hidden metadata.$helpText
 
                         RESULT: NOT VERIFIED.
                     """.trimIndent(),
@@ -161,9 +171,6 @@ class VerificationHelper(
                             isVerified = false
                         )
 
-                    // FIXED: Try cropped → full → robust in sequence. Previous
-                    // version gave up after one attempt, causing false negatives
-                    // on images that had been recompressed (WhatsApp, screenshots).
                     var result: String? = null
 
                     // Attempt 1: exact crop (fast, precise)
