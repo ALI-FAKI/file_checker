@@ -56,15 +56,18 @@ class ReceiptSecurityManager(
     /**
      * Computes the stable manifest digest used by the QR payload.
      *
-     * Artifact records and signature records are excluded because they
-     * are only available after the document is stamped and co-signed.
+     * Artifact records, the multi-signature list, and the legacy
+     * single-signature field are all excluded, because they are only
+     * available after the document is stamped and co-signed.
      *
-     * All stable identity and document metadata fields remain included.
+     * Excluding both signature fields guarantees that the stable digest
+     * is byte-identical for old (single-sig) and new (multi-sig) documents.
      */
     fun computeManifestSha256(manifest: IntegrityManifestV4): String {
         val stableManifest = manifest.copy(
             injectedArtifacts = emptyList(),
-            signatures = emptyList()
+            signatures = emptyList(),
+            finalManifestSignatureBase64 = ""
         )
 
         return sha256Bytes(stableManifest.toCanonicalBytes())
@@ -146,8 +149,9 @@ class ReceiptSecurityManager(
         }
 
         return try {
-            // The canonical signing bytes exclude the signatures array.
-            // Thus, adding this signature does not invalidate prior signers.
+            // The canonical signing bytes exclude the signatures array and
+            // the legacy single-signature field. Thus, adding this signature
+            // does not invalidate prior signers.
             val signingBytes = manifest.toFinalManifestSigningBytes()
 
             val signature = if (useIssuerSpecificKey) {
@@ -195,9 +199,17 @@ class ReceiptSecurityManager(
     /**
      * Verifies every signature in the manifest.
      *
-     * The `publicKeyBase64` parameter is intentionally kept for API
-     * compatibility with callers that pass the QR payload's public key.
-     * Each signature is now verified against its own embedded public key.
+     * Verifies the new multi-signature list first. If the manifest has
+     * no entries in the list, falls back to verifying the legacy single
+     * signature field (finalManifestSignatureBase64), which was used
+     * before multi-signature support was added.
+     *
+     * This ensures already-stamped documents continue to verify after
+     * the multi-signature upgrade.
+     *
+     * The `publicKeyBase64` parameter is intentionally kept for the
+     * legacy path so callers that pass the QR payload's public key can
+     * verify single-sig documents without modification.
      */
     fun verifyFinalManifestSignatureV4(
         manifest: IntegrityManifestV4,
@@ -207,11 +219,6 @@ class ReceiptSecurityManager(
         if (manifest.version != RECEIPT_VERSION_V4) return false
         if (manifest.receiptId.isBlank()) return false
         if (manifest.issuerId.isBlank()) return false
-
-        if (manifest.signatures.isEmpty()) {
-            Log.w(TAG, "Manifest has no signatures to verify")
-            return false
-        }
 
         if (
             !SHA256_REGEX.matches(
@@ -239,44 +246,73 @@ class ReceiptSecurityManager(
 
         val signingBytes = manifest.toFinalManifestSigningBytes()
 
-        for (sig in manifest.signatures) {
-            if (sig.publicKeyBase64.isBlank()) {
-                Log.w(
-                    TAG,
-                    "Signature for issuer ${sig.issuerId} has empty public key"
-                )
+        // ----------------------------------------------------------------
+        // PATH 1: Multi-signature list (current format)
+        // ----------------------------------------------------------------
+        if (manifest.signatures.isNotEmpty()) {
+            for (sig in manifest.signatures) {
+                if (sig.publicKeyBase64.isBlank()) {
+                    Log.w(
+                        TAG,
+                        "Signature for issuer ${sig.issuerId} has empty public key"
+                    )
+                    return false
+                }
+
+                if (sig.signatureBase64.isBlank()) {
+                    Log.w(
+                        TAG,
+                        "Signature for issuer ${sig.issuerId} is empty"
+                    )
+                    return false
+                }
+
+                val isValid = try {
+                    keyManager.verify(
+                        data = signingBytes,
+                        signatureBase64 = sig.signatureBase64,
+                        publicKeyBase64 = sig.publicKeyBase64
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Signature verification threw for ${sig.issuerId}", e)
+                    false
+                }
+
+                if (!isValid) {
+                    Log.w(
+                        TAG,
+                        "Signature verification failed for issuer: ${sig.issuerId}"
+                    )
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        // ----------------------------------------------------------------
+        // PATH 2: Legacy single-signature field (pre-multi-sig documents)
+        // ----------------------------------------------------------------
+        if (manifest.finalManifestSignatureBase64.isNotBlank()) {
+            if (publicKeyBase64.isBlank()) {
+                Log.w(TAG, "Legacy signature present but no public key provided")
                 return false
             }
 
-            if (sig.signatureBase64.isBlank()) {
-                Log.w(
-                    TAG,
-                    "Signature for issuer ${sig.issuerId} is empty"
-                )
-                return false
-            }
-
-            val isValid = try {
+            return try {
                 keyManager.verify(
                     data = signingBytes,
-                    signatureBase64 = sig.signatureBase64,
-                    publicKeyBase64 = sig.publicKeyBase64
+                    signatureBase64 = manifest.finalManifestSignatureBase64,
+                    publicKeyBase64 = publicKeyBase64
                 )
             } catch (e: Exception) {
-                Log.w(TAG, "Signature verification threw for ${sig.issuerId}", e)
+                Log.w(TAG, "Legacy signature verification threw", e)
                 false
-            }
-
-            if (!isValid) {
-                Log.w(
-                    TAG,
-                    "Signature verification failed for issuer: ${sig.issuerId}"
-                )
-                return false
             }
         }
 
-        return true
+        Log.w(TAG, "Manifest has no signatures to verify")
+        return false
     }
 
     fun computePerceptualHash(bitmap: Bitmap): String {
@@ -571,8 +607,6 @@ class ReceiptSecurityManager(
             return null
         }
 
-        // Upscale small bitmaps so dense QR modules have enough pixels per cell,
-        // while capping huge bitmaps at 2400px to keep decoding fast.
         val maxDim = maxOf(bitmap.width, bitmap.height)
         val minDim = minOf(bitmap.width, bitmap.height)
         val scale = when {
@@ -641,8 +675,6 @@ class ReceiptSecurityManager(
             return null
         }
 
-        // Try square center crop and overlapping quadrant/center crops for small or dense QRs
-        // embedded in larger images or screenshots.
         val side = minOf(bitmap.width, bitmap.height)
         val candidates = mutableListOf<Pair<Int, Int>>()
 
