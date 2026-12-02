@@ -114,15 +114,23 @@ class IssuerManagementActivity : AppCompatActivity() {
 
     private fun showOwnPublicKey() {
         try {
+            val issuerId = repository.getIssuerId().trim()
+            if (issuerId.isBlank()) {
+                showError("Set an active issuer ID before viewing its signing key.")
+                return
+            }
+
             val keyManager = ReceiptKeyManager()
-            val publicKey = keyManager.getPublicKeyBase64()
-            val fingerprint = exporter.getPublicKeyFingerprint()
+            // This must be the same issuer-specific key used by RS_V4 stamping,
+            // co-signing, and the exported registration package.
+            val publicKey = keyManager.getPublicKeyBase64(issuerId)
+            val fingerprint = exporter.getPublicKeyFingerprint(issuerId)
 
             val message = """
                 Active issuer:
-                ${repository.getIssuerId()}
+                $issuerId
 
-                Public key:
+                Issuer-specific public key:
                 $publicKey
 
                 SHA-256 fingerprint:
@@ -130,9 +138,10 @@ class IssuerManagementActivity : AppCompatActivity() {
 
                 Keep the private key on this device.
                 Share only the public key and fingerprint.
+                This key must match the issuer registration package.
             """.trimIndent()
 
-            showCopyDialog("My Public Key", message)
+            showCopyDialog("My Issuer Public Key", message)
 
         } catch (e: Exception) {
             showError(e.message)
