@@ -20,7 +20,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.ali.receiptshield.crypto.DocumentFormatV4
 import com.ali.receiptshield.crypto.IntegrityManifestV4
@@ -91,10 +90,6 @@ class MainActivity : AppCompatActivity() {
     private var pendingIssuer: String = ""
     private var pendingTimestamp: Long = 0L
 
-    // Co-sign state
-    private var lastVerifiedUri: Uri? = null
-    private var lastVerifiedManifest: IntegrityManifestV4? = null
-
     private val dateFormatter by lazy {
         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
     }
@@ -107,6 +102,11 @@ class MainActivity : AppCompatActivity() {
     private val pickFileToVerify =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             uri?.let { runVerification(it) }
+        }
+
+    private val pickFileToCoSign =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            uri?.let { runCoSign(it) }
         }
 
     // LIVE CAMERA SCANNER
@@ -334,6 +334,18 @@ class MainActivity : AppCompatActivity() {
 
                 if (originalBytes.isEmpty()) throw Exception("The selected file is empty")
 
+                // PREVENT DOUBLE STAMPING
+                val existingManifest: IntegrityManifestV4? = withContext(Dispatchers.Default) {
+                    when (extension) {
+                        "pdf" -> integrityManager.extractManifestFromPdfBytes(originalBytes)
+                        "docx" -> integrityManager.extractManifestFromDocxBytes(originalBytes)
+                        else -> integrityManager.extractManifestAndCleanImageBytes(originalBytes)?.second
+                    }
+                }
+                if (existingManifest != null) {
+                    throw Exception("This document is already stamped. Please use the 'Co-Sign an Existing Document' button instead.")
+                }
+
                 val hash = withContext(Dispatchers.Default) {
                     if (extension == "docx") {
                         integrityManager.computeCanonicalDocxHash(originalBytes)
@@ -357,6 +369,50 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 clearPendingWorkflow()
                 showLoading(false, "Error: ${e.message ?: "Unable to prepare file"}")
+            }
+        }
+    }
+
+    private fun runCoSign(fileUri: Uri) {
+        lifecycleScope.launch {
+            showLoading(true, "Inspecting document before co-signing...")
+
+            try {
+                val fileName = fileHelper.getFileName(fileUri)
+                val fileBytes = withContext(Dispatchers.IO) {
+                    contentResolver.openInputStream(fileUri)?.use { it.readBytes() }
+                        ?: throw Exception("Cannot read selected file")
+                }
+
+                if (fileBytes.isEmpty()) {
+                    throw Exception("The selected file is empty.")
+                }
+
+                val format = DocumentFormatV4.fromFileNameOrMime(fileName, contentResolver.getType(fileUri))
+
+                val manifest = withContext(Dispatchers.Default) {
+                    when (format) {
+                        DocumentFormatV4.PDF -> integrityManager.extractManifestFromPdfBytes(fileBytes)
+                        DocumentFormatV4.DOCX -> integrityManager.extractManifestFromDocxBytes(fileBytes)
+                        DocumentFormatV4.PNG,
+                        DocumentFormatV4.JPG,
+                        DocumentFormatV4.JPEG,
+                        DocumentFormatV4.WEBP,
+                        DocumentFormatV4.BMP -> integrityManager.extractManifestAndCleanImageBytes(fileBytes)?.second
+                        else -> null
+                    }
+                } ?: throw Exception("No ReceiptShield manifest found in this file.")
+
+                if (manifest.finalManifestSignatureBase64.isBlank()) {
+                    throw Exception("This document does not have a valid final manifest signature to co-sign.")
+                }
+
+                // Multi-signature manifest storage and in-place manifest replacement helpers
+                // are not yet present in IntegrityManifestV4 / RsV4IntegrityManager.
+                throw Exception("Co-signing is not yet supported for $RECEIPT_VERSION_V4 manifests.")
+            } catch (e: Exception) {
+                showLoading(false, null)
+                Toast.makeText(this@MainActivity, "Co-Sign Failed: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -506,7 +562,7 @@ class MainActivity : AppCompatActivity() {
 
         // CO-SIGN BUTTON
         binding.btnCoSign.setOnClickListener {
-            performCoSign()
+            pickFileToCoSign.launch("*/*")
         }
 
         // 3-DOT MENU LOGIC
@@ -854,7 +910,6 @@ class MainActivity : AppCompatActivity() {
             binding.tvVerifyStatus.text = "Running $RECEIPT_VERSION_V4 integrity and binding checks..."
             binding.btnTrustIssuer.visibility = View.GONE
             binding.btnTrustIssuer.setOnClickListener(null)
-            binding.btnCoSign.visibility = View.GONE
 
             try {
                 val fileName = fileHelper.getFileName(fileUri)
@@ -863,30 +918,6 @@ class MainActivity : AppCompatActivity() {
                 binding.progressBar.visibility = View.GONE
                 binding.tvVerifyStatus.setTextColor(outcome.color)
                 binding.tvVerifyStatus.text = "${outcome.title}\n\n${outcome.message}"
-
-                // CO-SIGN LOGIC
-                if (outcome.isVerified) {
-                    val fileBytes = withContext(Dispatchers.IO) {
-                        contentResolver.openInputStream(fileUri)?.use { it.readBytes() }
-                    }
-                    
-                    if (fileBytes != null) {
-                        val format = DocumentFormatV4.fromFileNameOrMime(fileName, contentResolver.getType(fileUri))
-                        val manifest = when (format) {
-                            DocumentFormatV4.PDF -> integrityManager.extractManifestFromPdfBytes(fileBytes)
-                            DocumentFormatV4.DOCX -> integrityManager.extractManifestFromDocxBytes(fileBytes)
-                            DocumentFormatV4.PNG, DocumentFormatV4.JPG, DocumentFormatV4.JPEG, DocumentFormatV4.WEBP, DocumentFormatV4.BMP -> integrityManager.extractManifestAndCleanImageBytes(fileBytes)?.second
-                            else -> null
-                        }
-
-                        if (manifest != null) {
-                            lastVerifiedUri = fileUri
-                            lastVerifiedManifest = manifest
-                            binding.btnCoSign.visibility = View.VISIBLE
-                            binding.btnCoSign.text = "Co-Sign as ${repository.getIssuerId()}"
-                        }
-                    }
-                }
 
                 val issuerId = outcome.untrustedIssuerId
                 val publicKey = outcome.untrustedPublicKeyBase64
@@ -912,77 +943,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun performCoSign() {
-        val uri = lastVerifiedUri
-        val manifest = lastVerifiedManifest
-
-        if (uri == null || manifest == null) {
-            Toast.makeText(this, "No verified document loaded to co-sign.", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        lifecycleScope.launch {
-            binding.progressBar.visibility = View.VISIBLE
-            binding.btnCoSign.visibility = View.GONE
-
-            try {
-                val fileName = fileHelper.getFileName(uri)
-                val fileBytes = withContext(Dispatchers.IO) {
-                    contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw Exception("Cannot read file")
-                }
-
-                val format = DocumentFormatV4.fromFileNameOrMime(fileName, contentResolver.getType(uri))
-
-                // 1. Sign the existing manifest with our key
-                val newManifest = withContext(Dispatchers.Default) {
-                    securityManager.signFinalManifestV4(manifest)
-                }
-
-                // 2. Embed the new manifest into the file
-                val updatedBytes = withContext(Dispatchers.IO) {
-                    when (format) {
-                        DocumentFormatV4.PDF -> integrityManager.updateManifestInPdfBytes(fileBytes, newManifest)
-                        DocumentFormatV4.DOCX -> integrityManager.updateManifestInDocxBytes(fileBytes, newManifest)
-                        DocumentFormatV4.PNG, DocumentFormatV4.JPG, DocumentFormatV4.JPEG, DocumentFormatV4.WEBP, DocumentFormatV4.BMP -> 
-                            integrityManager.updateManifestInImageBytes(fileBytes, newManifest)
-                        else -> throw Exception("Unsupported format for co-signing")
-                    }
-                }
-
-                // 3. Save the file
-                val cleanBase = fileName.substringBeforeLast('.')
-                val outputFile = File(fileHelper.createStampsDirectory(), "${cleanBase}_CoSigned_${System.currentTimeMillis()}.${fileName.substringAfterLast('.')}")
-                
-                withContext(Dispatchers.IO) {
-                    outputFile.writeBytes(updatedBytes)
-                }
-
-                binding.progressBar.visibility = View.GONE
-
-                // 4. Show Success Dialog and Fix Scoped Storage crash with FileProvider
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Co-Sign Successful")
-                    .setMessage("The document now has ${newManifest.signatures.size} signatures.\n\nSaved as: ${outputFile.name}")
-                    .setPositiveButton("Verify Now") { _, _ ->
-                        val safeUri = FileProvider.getUriForFile(
-                            this@MainActivity,
-                            "${packageName}.fileprovider",
-                            outputFile
-                        )
-                        runVerification(safeUri)
-                    }
-                    .setNegativeButton("Close", null)
-                    .setCancelable(false)
-                    .show()
-
-            } catch (e: Exception) {
-                binding.progressBar.visibility = View.GONE
-                binding.btnCoSign.visibility = View.VISIBLE
-                Toast.makeText(this@MainActivity, "Co-Sign failed: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
     private fun processScannedQrContent(payloadString: String) {
         lifecycleScope.launch {
             binding.progressBar.visibility = View.VISIBLE
@@ -990,7 +950,6 @@ class MainActivity : AppCompatActivity() {
             binding.tvVerifyStatus.text = "Checking $RECEIPT_VERSION_V4 signature and issuer trust..."
             binding.btnTrustIssuer.visibility = View.GONE
             binding.btnTrustIssuer.setOnClickListener(null)
-            binding.btnCoSign.visibility = View.GONE
 
             try {
                 val payload = ReceiptPayloadV4.fromQrJsonString(payloadString)
