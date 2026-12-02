@@ -241,12 +241,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun autoRegisterDeviceKey(issuerId: String) {
+        val cleanIssuerId = issuerId.trim()
+        if (cleanIssuerId.isBlank()) {
+            Log.w(TAG, "Auto-register skipped: issuer ID is empty")
+            return
+        }
+
         try {
-            val publicKey = ReceiptKeyManager().getPublicKeyBase64()
-            trustedIssuerRegistry.registerIssuer(issuerId, publicKey)
-            Log.i(TAG, "Auto-registered device key for issuer: $issuerId")
+            // New RS_V4 stamps and co-signatures use issuer-specific keys.
+            // Register the matching public key, not the legacy shared key.
+            val publicKey = ReceiptKeyManager()
+                .getPublicKeyBase64(cleanIssuerId)
+
+            val registered = trustedIssuerRegistry.registerIssuer(
+                cleanIssuerId,
+                publicKey
+            )
+
+            if (registered) {
+                Log.i(TAG, "Auto-registered issuer-specific device key for: $cleanIssuerId")
+            } else {
+                Log.w(TAG, "Trusted issuer registry rejected the device key for: $cleanIssuerId")
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "Auto-register failed: ${e.message}")
+            Log.w(TAG, "Auto-register failed for issuer $cleanIssuerId: ${e.message}", e)
         }
     }
 
