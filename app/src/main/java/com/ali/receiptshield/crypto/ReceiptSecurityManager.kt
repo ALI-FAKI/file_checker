@@ -5,13 +5,17 @@ import android.graphics.Color
 import android.util.Log
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.EncodeHintType
+import com.google.zxing.InvertedLuminanceSource
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.EnumMap
 import java.util.UUID
 
 class ReceiptSecurityManager(
@@ -21,6 +25,13 @@ class ReceiptSecurityManager(
     companion object {
         private const val TAG = "ReceiptSecurityManager"
         private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
+
+        private val QR_DECODE_HINTS: Map<DecodeHintType, Any> by lazy {
+            EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
+                put(DecodeHintType.POSSIBLE_FORMATS, listOf(BarcodeFormat.QR_CODE))
+                put(DecodeHintType.TRY_HARDER, true)
+            }
+        }
     }
 
     fun sha256Bytes(bytes: ByteArray): String {
@@ -512,8 +523,8 @@ class ReceiptSecurityManager(
 
     fun generateQRCodeBitmap(
         content: String,
-        width: Int = 512,
-        height: Int = 512
+        width: Int = 768,
+        height: Int = 768
     ): Bitmap? {
 
         if (content.isBlank() || width <= 0 || height <= 0) {
@@ -522,7 +533,7 @@ class ReceiptSecurityManager(
 
         return try {
             val writer = QRCodeWriter()
-            val hints = mapOf(EncodeHintType.MARGIN to 1)
+            val hints = mapOf(EncodeHintType.MARGIN to 3)
 
             val bitMatrix = writer.encode(
                 content,
@@ -556,65 +567,72 @@ class ReceiptSecurityManager(
     }
 
     fun decodeQRCode(bitmap: Bitmap): String? {
-        var safeBitmap: Bitmap? = null
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return null
+        }
+
+        // Upscale small bitmaps so dense QR modules have enough pixels per cell,
+        // while capping huge bitmaps at 2400px to keep decoding fast.
+        val maxDim = maxOf(bitmap.width, bitmap.height)
+        val minDim = minOf(bitmap.width, bitmap.height)
+        val scale = when {
+            maxDim > 2400 -> 2400f / maxDim
+            minDim in 1..699 -> (900f / minDim).coerceAtMost(3.0f)
+            else -> 1.0f
+        }
+
+        val safeBitmap = if (scale != 1.0f) {
+            Bitmap.createScaledBitmap(
+                bitmap,
+                (bitmap.width * scale).toInt().coerceAtLeast(1),
+                (bitmap.height * scale).toInt().coerceAtLeast(1),
+                scale <= 1.0f
+            )
+        } else {
+            bitmap
+        }
 
         return try {
-            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
-                return null
-            }
-
-            safeBitmap = if (bitmap.width > 2000 || bitmap.height > 2000) {
-                val ratio = 2000f / maxOf(bitmap.width, bitmap.height)
-
-                Bitmap.createScaledBitmap(
-                    bitmap,
-                    (bitmap.width * ratio).toInt().coerceAtLeast(1),
-                    (bitmap.height * ratio).toInt().coerceAtLeast(1),
-                    true
-                )
-            } else {
-                bitmap
-            }
-
-            val pixels = IntArray(
-                safeBitmap.width * safeBitmap.height
-            )
-
-            safeBitmap.getPixels(
-                pixels,
-                0,
-                safeBitmap.width,
-                0,
-                0,
-                safeBitmap.width,
-                safeBitmap.height
-            )
-
-            val source = RGBLuminanceSource(
-                safeBitmap.width,
-                safeBitmap.height,
-                pixels
-            )
-
-            val binaryBitmap = BinaryBitmap(
-                HybridBinarizer(source)
-            )
-
-            MultiFormatReader().decode(binaryBitmap).text
-
+            decodeSingleBitmapPass(safeBitmap)
         } catch (_: Exception) {
             null
         } finally {
-            if (safeBitmap != null && safeBitmap !== bitmap) {
+            if (safeBitmap !== bitmap && !safeBitmap.isRecycled) {
                 safeBitmap.recycle()
             }
         }
     }
 
+    private fun decodeSingleBitmapPass(target: Bitmap): String? {
+        val pixels = IntArray(target.width * target.height)
+        target.getPixels(pixels, 0, target.width, 0, 0, target.width, target.height)
+
+        val baseSource = RGBLuminanceSource(target.width, target.height, pixels)
+        val sources = listOf(baseSource, InvertedLuminanceSource(baseSource))
+
+        for (source in sources) {
+            for (useGlobalBinarizer in listOf(false, true)) {
+                val binarizer = if (useGlobalBinarizer) {
+                    GlobalHistogramBinarizer(source)
+                } else {
+                    HybridBinarizer(source)
+                }
+                val binaryBitmap = BinaryBitmap(binarizer)
+                val text = try {
+                    MultiFormatReader().decode(binaryBitmap, QR_DECODE_HINTS).text
+                } catch (_: Exception) {
+                    null
+                }
+                if (!text.isNullOrBlank()) {
+                    return text
+                }
+            }
+        }
+        return null
+    }
+
     fun decodeQRCodeRobust(bitmap: Bitmap): String? {
-
         val fullResult = decodeQRCode(bitmap)
-
         if (!fullResult.isNullOrBlank()) {
             return fullResult
         }
@@ -623,27 +641,48 @@ class ReceiptSecurityManager(
             return null
         }
 
-        val size = minOf(bitmap.width, bitmap.height)
-        val left = (bitmap.width - size) / 2
-        val top = (bitmap.height - size) / 2
+        // Try square center crop and overlapping quadrant/center crops for small or dense QRs
+        // embedded in larger images or screenshots.
+        val side = minOf(bitmap.width, bitmap.height)
+        val candidates = mutableListOf<Pair<Int, Int>>()
 
-        return try {
-            val cropped = Bitmap.createBitmap(
-                bitmap,
-                left,
-                top,
-                size,
-                size
-            )
+        val centerLeft = ((bitmap.width - side) / 2).coerceAtLeast(0)
+        val centerTop = ((bitmap.height - side) / 2).coerceAtLeast(0)
+        candidates.add(centerLeft to centerTop)
+
+        if (bitmap.width > side || bitmap.height > side) {
+            val maxLeft = (bitmap.width - side).coerceAtLeast(0)
+            val maxTop = (bitmap.height - side).coerceAtLeast(0)
+            candidates.add(0 to 0)
+            candidates.add(maxLeft to 0)
+            candidates.add(0 to maxTop)
+            candidates.add(maxLeft to maxTop)
+        }
+
+        for ((left, top) in candidates.distinct()) {
+            val cropWidth = side.coerceAtMost(bitmap.width - left)
+            val cropHeight = side.coerceAtMost(bitmap.height - top)
+            if (cropWidth <= 0 || cropHeight <= 0) continue
+
+            val cropped = try {
+                Bitmap.createBitmap(bitmap, left, top, cropWidth, cropHeight)
+            } catch (e: Exception) {
+                Log.w(TAG, "Crop failed during robust QR decode: ${e.message}")
+                null
+            } ?: continue
 
             try {
-                decodeQRCode(cropped)
+                val decoded = decodeQRCode(cropped)
+                if (!decoded.isNullOrBlank()) {
+                    return decoded
+                }
             } finally {
-                cropped.recycle()
+                if (!cropped.isRecycled) {
+                    cropped.recycle()
+                }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Robust QR decoding failed: ${e.message}")
-            null
         }
+
+        return null
     }
 }
