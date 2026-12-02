@@ -20,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.ali.receiptshield.crypto.DocumentFormatV4
 import com.ali.receiptshield.crypto.IntegrityManifestV4
@@ -375,7 +376,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun runCoSign(fileUri: Uri) {
         lifecycleScope.launch {
-            showLoading(true, "Inspecting document before co-signing...")
+            showLoading(true, "Verifying document before co-signing...")
 
             try {
                 val fileName = fileHelper.getFileName(fileUri)
@@ -390,7 +391,8 @@ class MainActivity : AppCompatActivity() {
 
                 val format = DocumentFormatV4.fromFileNameOrMime(fileName, contentResolver.getType(fileUri))
 
-                val manifest = withContext(Dispatchers.Default) {
+                // 1. Extract Manifest
+                val manifest: IntegrityManifestV4? = withContext(Dispatchers.Default) {
                     when (format) {
                         DocumentFormatV4.PDF -> integrityManager.extractManifestFromPdfBytes(fileBytes)
                         DocumentFormatV4.DOCX -> integrityManager.extractManifestFromDocxBytes(fileBytes)
@@ -401,15 +403,82 @@ class MainActivity : AppCompatActivity() {
                         DocumentFormatV4.BMP -> integrityManager.extractManifestAndCleanImageBytes(fileBytes)?.second
                         else -> null
                     }
-                } ?: throw Exception("No ReceiptShield manifest found in this file.")
-
-                if (manifest.finalManifestSignatureBase64.isBlank()) {
-                    throw Exception("This document does not have a valid final manifest signature to co-sign.")
+                }
+                if (manifest == null) {
+                    throw Exception("No ReceiptShield manifest found in this file.")
                 }
 
-                // Multi-signature manifest storage and in-place manifest replacement helpers
-                // are not yet present in IntegrityManifestV4 / RsV4IntegrityManager.
-                throw Exception("Co-signing is not yet supported for $RECEIPT_VERSION_V4 manifests.")
+                // 2. Verify existing signatures on the manifest
+                val signaturesValid = withContext(Dispatchers.Default) {
+                    manifest.signatures.isNotEmpty() &&
+                        securityManager.verifyFinalManifestSignatureV4(manifest, "")
+                }
+                if (!signaturesValid) {
+                    throw Exception("The existing signatures on this document are invalid. Cannot co-sign.")
+                }
+
+                showLoading(true, "Adding your signature...")
+
+                // 3. Append our signature using the current active issuer ID
+                val activeIssuer = repository.getIssuerId()
+                val manifestToSign = manifest.copy(issuerId = activeIssuer)
+                val newManifest = withContext(Dispatchers.Default) {
+                    securityManager.signFinalManifestV4(manifestToSign)
+                }
+
+                // 4. Embed the updated manifest
+                val updatedBytes = withContext(Dispatchers.IO) {
+                    when (format) {
+                        DocumentFormatV4.PDF -> integrityManager.updateManifestInPdfBytes(fileBytes, newManifest)
+                        DocumentFormatV4.DOCX -> integrityManager.updateManifestInDocxBytes(fileBytes, newManifest)
+                        DocumentFormatV4.PNG,
+                        DocumentFormatV4.JPG,
+                        DocumentFormatV4.JPEG,
+                        DocumentFormatV4.WEBP,
+                        DocumentFormatV4.BMP -> integrityManager.updateManifestInImageBytes(fileBytes, newManifest)
+                        else -> throw Exception("Unsupported format for co-signing")
+                    }
+                }
+
+                // 5. Save the file
+                val cleanBase = fileName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_")
+                val ext = fileName.substringAfterLast('.', "").ifBlank {
+                    when (format) {
+                        DocumentFormatV4.PDF -> "pdf"
+                        DocumentFormatV4.DOCX -> "docx"
+                        else -> "png"
+                    }
+                }
+                val outputFile = File(
+                    fileHelper.createStampsDirectory(),
+                    "${cleanBase}_CoSigned_${System.currentTimeMillis()}.$ext"
+                )
+
+                withContext(Dispatchers.IO) {
+                    outputFile.writeBytes(updatedBytes)
+                }
+
+                showLoading(false, null)
+
+                // 6. Show success dialog
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Co-Sign Successful")
+                    .setMessage(
+                        "You have successfully co-signed this document.\n\n" +
+                            "It now has ${newManifest.signatures.size} signatures.\n\n" +
+                            "Saved as: ${outputFile.name}"
+                    )
+                    .setPositiveButton("Verify Now") { _, _ ->
+                        val safeUri = FileProvider.getUriForFile(
+                            this@MainActivity,
+                            "${packageName}.fileprovider",
+                            outputFile
+                        )
+                        runVerification(safeUri)
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+
             } catch (e: Exception) {
                 showLoading(false, null)
                 Toast.makeText(this@MainActivity, "Co-Sign Failed: ${e.message}", Toast.LENGTH_LONG).show()
