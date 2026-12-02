@@ -20,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.ali.receiptshield.crypto.DocumentFormatV4
 import com.ali.receiptshield.crypto.IntegrityManifestV4
@@ -508,6 +509,30 @@ class MainActivity : AppCompatActivity() {
             performCoSign()
         }
 
+        // 3-DOT MENU LOGIC
+        binding.btnMenu.setOnClickListener {
+            val options = arrayOf("About ReceiptShield", "Clear App Cache", "Close")
+            AlertDialog.Builder(this)
+                .setTitle("Menu")
+                .setItems(options) { dialog, which ->
+                    when (which) {
+                        0 -> {
+                            AlertDialog.Builder(this)
+                                .setTitle("About ReceiptShield V4.5")
+                                .setMessage("100% Offline Cryptographic Document Verification.\n\nBuilt for enterprise-grade multi-signature workflows.")
+                                .setPositiveButton("OK", null)
+                                .show()
+                        }
+                        1 -> {
+                            cacheDir.deleteRecursively()
+                            Toast.makeText(this, "Cache cleared", Toast.LENGTH_SHORT).show()
+                        }
+                        2 -> dialog.dismiss()
+                    }
+                }
+                .show()
+        }
+
         binding.btnSaveStampedFile.setOnClickListener {
             val file = latestOutputFile
             if (file == null || !file.exists()) {
@@ -933,14 +958,22 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 binding.progressBar.visibility = View.GONE
-                Toast.makeText(
-                    this@MainActivity,
-                    "Successfully co-signed! Saved to: ${outputFile.name}",
-                    Toast.LENGTH_LONG
-                ).show()
 
-                // Re-verify the newly co-signed file
-                runVerification(Uri.fromFile(outputFile))
+                // 4. Show Success Dialog and Fix Scoped Storage crash with FileProvider
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Co-Sign Successful")
+                    .setMessage("The document now has ${newManifest.signatures.size} signatures.\n\nSaved as: ${outputFile.name}")
+                    .setPositiveButton("Verify Now") { _, _ ->
+                        val safeUri = FileProvider.getUriForFile(
+                            this@MainActivity,
+                            "${packageName}.fileprovider",
+                            outputFile
+                        )
+                        runVerification(safeUri)
+                    }
+                    .setNegativeButton("Close", null)
+                    .setCancelable(false)
+                    .show()
 
             } catch (e: Exception) {
                 binding.progressBar.visibility = View.GONE
