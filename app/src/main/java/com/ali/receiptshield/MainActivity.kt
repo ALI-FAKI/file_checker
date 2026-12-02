@@ -677,7 +677,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // CO-SIGN BUTTON
+        // CO-SIGN BUTTON (Now in the Stamp Section)
         binding.btnCoSign.setOnClickListener {
             pickFileToCoSign.launch("*/*")
         }
@@ -881,8 +881,7 @@ class MainActivity : AppCompatActivity() {
                             originalBytes = originalBytes, receiptId = receiptId, originalDocSha256 = originalHash,
                             issuerId = issuer, stampMode = stampModeV4, qrBitmap = qrBitmap,
                             qrPlacement = if (mode.includesQr) qrPlacement else null, signature = documentSignature,
-                            signatureMeta = signatureMeta, outputFile = outputFile,
-                            createdAtMillis = timestamp
+                            signatureMeta = signatureMeta, outputFile = outputFile
                         )
                     }
 
@@ -927,7 +926,7 @@ class MainActivity : AppCompatActivity() {
                             originalBytes = docxInputBytes, receiptId = receiptId, originalDocSha256 = originalHash,
                             issuerId = issuer, stampMode = stampModeV4, qrBitmap = qrBitmap,
                             qrPlacement = if (mode.includesQr) qrPlacement else null, signatureMeta = signatureMeta,
-                            outputFile = outputFile, createdAtMillis = timestamp
+                            outputFile = outputFile
                         )
                     }
 
