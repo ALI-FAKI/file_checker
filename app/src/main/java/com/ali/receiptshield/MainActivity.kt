@@ -420,10 +420,18 @@ class MainActivity : AppCompatActivity() {
                 showLoading(true, "Adding your signature...")
 
                 // 3. Append our signature using the current active issuer ID
-                val activeIssuer = repository.getIssuerId()
-                val manifestToSign = manifest.copy(issuerId = activeIssuer)
+                val activeIssuer = repository.getIssuerId().trim()
+                if (activeIssuer.isBlank()) {
+                    throw Exception("No active issuer is configured. Register or select an issuer before co-signing.")
+                }
+
+                // Keep the original manifest issuerId unchanged. The active issuer
+                // is recorded only on this new co-signature.
                 val newManifest = withContext(Dispatchers.Default) {
-                    securityManager.signFinalManifestV4(manifestToSign)
+                    securityManager.signFinalManifestV4(
+                        manifest = manifest,
+                        signerIssuerId = activeIssuer
+                    )
                 }
 
                 // 4. Embed the updated manifest
