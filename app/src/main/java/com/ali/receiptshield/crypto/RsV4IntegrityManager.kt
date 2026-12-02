@@ -262,9 +262,19 @@ class RsV4IntegrityManager(
         if (payload.issuerId != manifest.issuerId) return false
         if (!payload.originalDocSha256.equals(manifest.originalDocSha256, ignoreCase = true)) return false
 
+        // The QR payload's signed digest must match both its own provisional
+        // manifest and the manifest extracted from the actual document.
+        // Checking only payload.integrityManifest would allow an attacker to
+        // replace stable fields in the embedded manifest while leaving the
+        // independently signed QR payload untouched.
         val qrStableDigest = computeManifestDigest(payload.integrityManifest)
         if (!payload.manifestSha256.equals(qrStableDigest, ignoreCase = true)) return false
 
+        val embeddedStableDigest = computeManifestDigest(manifest)
+        if (!payload.manifestSha256.equals(embeddedStableDigest, ignoreCase = true)) return false
+
+        // Manifest signatures are verified separately against their embedded
+        // public keys. Keep this check after the stable-field binding checks.
         if (!verifyCompletedManifestSignature(manifest, payload)) return false
 
         return true
