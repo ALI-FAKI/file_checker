@@ -411,8 +411,9 @@ class DocumentStampHelper(
                 qrBitmap
             )
 
-            val qrSize = 60f
             val margin = 24f
+            val maxFit = minOf(pageBox.width - margin * 2f, pageBox.height - margin * 2f).coerceAtLeast(24f)
+            val qrSize = 96f.coerceAtMost(maxFit)
 
             val x = (pageBox.width - qrSize - margin)
                 .coerceAtLeast(0f)
@@ -717,8 +718,9 @@ class DocumentStampHelper(
                     qrBitmap
                 )
 
-                val qrSize = 60f
                 val margin = 24f
+                val maxFit = minOf(qrPageBox.width - margin * 2f, qrPageBox.height - margin * 2f).coerceAtLeast(24f)
+                val qrSize = 96f.coerceAtMost(maxFit)
 
                 val qrX = (
                     qrPageBox.width - qrSize - margin
@@ -992,7 +994,7 @@ class DocumentStampHelper(
             for (pageIndex in 0 until document.numberOfPages) {
                 val bitmap = renderer.renderImageWithDPI(
                     pageIndex,
-                    200f
+                    300f
                 )
 
                 try {
@@ -1008,7 +1010,7 @@ class DocumentStampHelper(
                         if (cropped != null) {
                             try {
                                 val result =
-                                    securityManager.decodeQRCode(cropped)
+                                    securityManager.decodeQRCodeRobust(cropped)
 
                                 if (!result.isNullOrBlank()) {
                                     return result
@@ -1019,7 +1021,7 @@ class DocumentStampHelper(
                         }
                     }
 
-                    val result = securityManager.decodeQRCode(bitmap)
+                    val result = securityManager.decodeQRCodeRobust(bitmap)
 
                     if (!result.isNullOrBlank()) {
                         return result
@@ -1059,7 +1061,7 @@ class DocumentStampHelper(
                 if (bitmap != null) {
                     try {
                         val result =
-                            securityManager.decodeQRCode(bitmap)
+                            securityManager.decodeQRCodeRobust(bitmap)
 
                         if (!result.isNullOrBlank()) {
                             return result
@@ -1084,7 +1086,7 @@ class DocumentStampHelper(
 
                 try {
                     val result =
-                        securityManager.decodeQRCode(bitmap)
+                        securityManager.decodeQRCodeRobust(bitmap)
 
                     if (!result.isNullOrBlank()) {
                         return result
@@ -1119,9 +1121,9 @@ class DocumentStampHelper(
                 .toInt()
                 .coerceIn(1, bitmap.height - y)
 
-            val margin = (w * 0.1f)
+            val margin = (w * 0.2f)
                 .toInt()
-                .coerceAtLeast(20)
+                .coerceAtLeast(32)
 
             val cropX = (x - margin).coerceAtLeast(0)
             val cropY = (y - margin).coerceAtLeast(0)
