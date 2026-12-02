@@ -308,7 +308,71 @@ class VerificationHelper(
                 )
             }
 
-            // 6. Verify trusted issuer registration
+            // 6. Verify any manifest-level signatures added by co-signers.
+            // Older RS_V4 documents may have no manifest signature records;
+            // those continue through the original QR-signature verification path.
+            if (manifest.signatures.isNotEmpty()) {
+                val manifestSignaturesValid = withContext(Dispatchers.Default) {
+                    securityManager.verifyFinalManifestSignatureV4(manifest, "")
+                }
+
+                if (!manifestSignaturesValid) {
+                    return@withContext outcome(
+                        status = VerificationStatus.INVALID_DIGITAL_SIGNATURE,
+                        title = "INVALID CO-SIGNATURE",
+                        message = """
+                            The document's co-signature records failed cryptographic verification.
+
+                            File: $fileName
+                            Receipt ID: ${manifest.receiptId}
+
+                            At least one co-signature is invalid or the signed manifest
+                            content has been changed.
+
+                            RESULT: CO-SIGNATURE VERIFICATION FAILED.
+                        """.trimIndent(),
+                        color = Color.rgb(198, 40, 40),
+                        isVerified = false
+                    )
+                }
+
+                // A mathematically valid signature does not, by itself, prove
+                // the signer's claimed identity. Each signer must also match
+                // a locally trusted issuer registration.
+                val untrustedCoSigner = manifest.signatures.firstOrNull { signature ->
+                    !trustedIssuerRegistry.isTrustedIssuer(
+                        issuerId = signature.issuerId,
+                        publicKeyBase64 = signature.publicKeyBase64
+                    )
+                }
+
+                if (untrustedCoSigner != null) {
+                    return@withContext outcome(
+                        status = VerificationStatus.SIGNATURE_VALID_ISSUER_UNTRUSTED,
+                        title = "CO-SIGNATURE VALID — SIGNER NOT TRUSTED",
+                        message = """
+                            The co-signature is cryptographically valid, but this device
+                            does not have a trusted registration matching this signer's ID
+                            and public key.
+
+                            File: $fileName
+                            Receipt ID: ${manifest.receiptId}
+                            Co-signer ID: ${untrustedCoSigner.issuerId}
+
+                            Confirm the signer's public-key fingerprint independently before
+                            choosing to trust this issuer.
+
+                            RESULT: SIGNATURE VALID — SIGNER IDENTITY NOT TRUSTED.
+                        """.trimIndent(),
+                        color = Color.rgb(245, 124, 0),
+                        isVerified = false,
+                        untrustedIssuerId = untrustedCoSigner.issuerId,
+                        untrustedPublicKeyBase64 = untrustedCoSigner.publicKeyBase64
+                    )
+                }
+            }
+
+            // 7. Verify trusted original QR issuer registration
             val issuerTrusted = isIssuerTrusted(payload, trustedIssuerRegistry)
             if (!issuerTrusted) {
                 return@withContext outcome(
@@ -349,6 +413,7 @@ class VerificationHelper(
                 - Trusted issuer registration: CONFIRMED
                 - QR-to-document manifest binding: VERIFIED
                 - Format integrity (${format.name}): INTACT
+                - Manifest co-signatures: ${if (manifest.signatures.isEmpty()) "NONE RECORDED (legacy RS_V4)" else "${manifest.signatures.size} VALID AND TRUSTED"}
 
                 RESULT: VERIFIED.
             """.trimIndent()
