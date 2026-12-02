@@ -380,6 +380,20 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 val fileName = fileHelper.getFileName(fileUri)
+
+                // Validate the complete RS_V4 document before modifying it.
+                // This verifies the original QR signature, QR/manifest binding,
+                // document integrity, and trust status of the original issuer
+                // and any co-signers already present.
+                val preflight = verificationHelper.verifyStampedFile(fileUri, fileName)
+                if (!preflight.isVerified) {
+                    throw Exception(
+                        "This document did not pass ReceiptShield verification. " +
+                            "Co-signing was stopped to protect its authenticity.\n\n" +
+                            preflight.message
+                    )
+                }
+
                 val fileBytes = withContext(Dispatchers.IO) {
                     contentResolver.openInputStream(fileUri)?.use { it.readBytes() }
                         ?: throw Exception("Cannot read selected file")
@@ -409,12 +423,16 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 // 2. Verify existing signatures on the manifest
+                // A freshly stamped RS_V4 document may legitimately have no
+                // manifest-level co-signatures yet. Its original QR signature
+                // and manifest binding were already checked by preflight above.
+                // If co-signatures exist, every one must verify before appending.
                 val signaturesValid = withContext(Dispatchers.Default) {
-                    manifest.signatures.isNotEmpty() &&
+                    manifest.signatures.isEmpty() ||
                         securityManager.verifyFinalManifestSignatureV4(manifest, "")
                 }
                 if (!signaturesValid) {
-                    throw Exception("The existing signatures on this document are invalid. Cannot co-sign.")
+                    throw Exception("One or more existing co-signatures are invalid. Cannot co-sign.")
                 }
 
                 showLoading(true, "Adding your signature...")
@@ -423,6 +441,10 @@ class MainActivity : AppCompatActivity() {
                 val activeIssuer = repository.getIssuerId().trim()
                 if (activeIssuer.isBlank()) {
                     throw Exception("No active issuer is configured. Register or select an issuer before co-signing.")
+                }
+
+                if (manifest.signatures.any { it.issuerId == activeIssuer }) {
+                    throw Exception("Issuer '$activeIssuer' has already co-signed this document.")
                 }
 
                 // Keep the original manifest issuerId unchanged. The active issuer
