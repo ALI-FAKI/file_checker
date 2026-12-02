@@ -54,7 +54,8 @@ class DocumentStampHelper(
         qrPlacement: QrPlacement?,
         signature: DocumentSignature?,
         signatureMeta: SignatureMetaV4?,
-        outputFile: File
+        outputFile: File,
+        createdAtMillis: Long = System.currentTimeMillis()
     ): IntegrityManifestV4 {
         val tempStampedFile = File.createTempFile("rs_v4_pdf_", ".pdf", context.cacheDir)
 
@@ -149,7 +150,8 @@ class DocumentStampHelper(
                         identifier = "pdf_rendered_pages",
                         digestSha256 = renderedDigest
                     )
-                )
+                ),
+                createdAtMillis = createdAtMillis
             )
 
             // Sign the completed manifest after all artifact hashes are known.
@@ -220,7 +222,8 @@ class DocumentStampHelper(
         qrBitmap: Bitmap?,
         qrPlacement: QrPlacement?,
         signatureMeta: SignatureMetaV4?,
-        outputFile: File
+        outputFile: File,
+        createdAtMillis: Long = System.currentTimeMillis()
     ): IntegrityManifestV4 {
 
         requireNotNull(qrBitmap) {
@@ -361,7 +364,8 @@ class DocumentStampHelper(
             issuerId = issuerId,
             qrPlacement = placementMeta,
             signatureMeta = signatureMeta,
-            injectedArtifacts = artifacts
+            injectedArtifacts = artifacts,
+            createdAtMillis = createdAtMillis
         )
 
         // Sign the completed manifest after all DOCX artifact hashes are known.
