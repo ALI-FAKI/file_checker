@@ -91,7 +91,7 @@ data class InjectedArtifactV4(
     val digestSha256: String
 )
 
-// NEW: A single co-signer record on the manifest
+// A single co-signer record on the manifest
 data class ManifestSignatureV4(
     val issuerId: String,
     val publicKeyBase64: String,
@@ -112,32 +112,47 @@ data class IntegrityManifestV4(
     val signatureMeta: SignatureMetaV4? = null,
     val injectedArtifacts: List<InjectedArtifactV4> = emptyList(),
 
-    // NEW: List of signatures (multi-signer support).
-    // This field is deliberately excluded from its own signing bytes.
-    val signatures: List<ManifestSignatureV4> = emptyList()
+    // Multi-signer list (new documents)
+    val signatures: List<ManifestSignatureV4> = emptyList(),
+
+    // Legacy single-signature field (old documents).
+    // Kept for backward compatibility so already-stamped files
+    // can still be verified after upgrading the app.
+    val finalManifestSignatureBase64: String = ""
 ) {
 
     /**
-     * Complete serialized manifest, including its signatures.
+     * Complete serialized manifest, including signatures and the
+     * legacy single-signature field (if present).
      */
     fun toCanonicalBytes(): ByteArray {
-        return toJsonString().toByteArray(Charsets.UTF_8)
+        return toJsonString(
+            includeSignatures = true,
+            includeFinalSignature = true
+        ).toByteArray(Charsets.UTF_8)
     }
 
     /**
      * Canonical bytes used when signing the completed manifest.
      *
-     * The signatures list is excluded to prevent circular signing
-     * and to allow new signatures to be appended without invalidating
-     * earlier ones.
+     * Both the new signatures list AND the legacy single-signature
+     * field are excluded. This keeps the signing bytes stable across:
+     *   - new multi-sig documents (signatures list empty at signing time)
+     *   - old single-sig documents (legacy field excluded from signing)
+     *
+     * As long as the base fields are the same, both verification paths
+     * produce byte-identical signing bytes.
      */
     fun toFinalManifestSigningBytes(): ByteArray {
-        return toJsonString(includeSignatures = false)
-            .toByteArray(Charsets.UTF_8)
+        return toJsonString(
+            includeSignatures = false,
+            includeFinalSignature = false
+        ).toByteArray(Charsets.UTF_8)
     }
 
     fun toJsonString(
-        includeSignatures: Boolean = true
+        includeSignatures: Boolean = true,
+        includeFinalSignature: Boolean = true
     ): String {
         return JSONObject().apply {
             put("version", version)
@@ -173,7 +188,6 @@ data class IntegrityManifestV4(
             }
 
             val artifactsArray = JSONArray()
-
             injectedArtifacts.forEach { artifact ->
                 artifactsArray.put(JSONObject().apply {
                     put("type", artifact.type.name)
@@ -181,12 +195,10 @@ data class IntegrityManifestV4(
                     put("digestSha256", artifact.digestSha256)
                 })
             }
-
             put("injectedArtifacts", artifactsArray)
 
             if (includeSignatures) {
                 val signaturesArray = JSONArray()
-
                 signatures.forEach { sig ->
                     signaturesArray.put(JSONObject().apply {
                         put("issuerId", sig.issuerId)
@@ -195,8 +207,11 @@ data class IntegrityManifestV4(
                         put("signedAtMillis", sig.signedAtMillis)
                     })
                 }
-
                 put("signatures", signaturesArray)
+            }
+
+            if (includeFinalSignature && finalManifestSignatureBase64.isNotBlank()) {
+                put("finalManifestSignatureBase64", finalManifestSignatureBase64)
             }
         }.toString()
     }
@@ -209,7 +224,6 @@ data class IntegrityManifestV4(
 
                 val qrPlacement = if (json.has("qrPlacement")) {
                     val placement = json.getJSONObject("qrPlacement")
-
                     PlacementMetaV4(
                         pageIndex = placement.getInt("pageIndex"),
                         xRatio = placement.getDouble("xRatio"),
@@ -224,11 +238,8 @@ data class IntegrityManifestV4(
                 val signatureMeta = if (json.has("signatureMeta")) {
                     val signature = json.getJSONObject("signatureMeta")
                     val placement = signature.getJSONObject("placement")
-
                     SignatureMetaV4(
-                        signatureDigestSha256 =
-                            signature.getString("signatureDigestSha256"),
-
+                        signatureDigestSha256 = signature.getString("signatureDigestSha256"),
                         placement = PlacementMetaV4(
                             pageIndex = placement.getInt("pageIndex"),
                             xRatio = placement.getDouble("xRatio"),
@@ -242,18 +253,13 @@ data class IntegrityManifestV4(
                 }
 
                 val artifacts = mutableListOf<InjectedArtifactV4>()
-
                 if (json.has("injectedArtifacts")) {
                     val array = json.getJSONArray("injectedArtifacts")
-
                     for (i in 0 until array.length()) {
                         val artifact = array.getJSONObject(i)
-
                         artifacts.add(
                             InjectedArtifactV4(
-                                type = InjectedArtifactType.valueOf(
-                                    artifact.getString("type")
-                                ),
+                                type = InjectedArtifactType.valueOf(artifact.getString("type")),
                                 identifier = artifact.getString("identifier"),
                                 digestSha256 = artifact.getString("digestSha256")
                             )
@@ -262,13 +268,10 @@ data class IntegrityManifestV4(
                 }
 
                 val signatures = mutableListOf<ManifestSignatureV4>()
-
                 if (json.has("signatures")) {
                     val array = json.getJSONArray("signatures")
-
                     for (i in 0 until array.length()) {
                         val sig = array.getJSONObject(i)
-
                         signatures.add(
                             ManifestSignatureV4(
                                 issuerId = sig.getString("issuerId"),
@@ -281,28 +284,19 @@ data class IntegrityManifestV4(
                 }
 
                 IntegrityManifestV4(
-                    version = json.optString(
-                        "version",
-                        RECEIPT_VERSION_V4
-                    ),
+                    version = json.optString("version", RECEIPT_VERSION_V4),
                     receiptId = json.getString("receiptId"),
                     createdAtMillis = json.getLong("createdAtMillis"),
-                    documentFormat = DocumentFormatV4.valueOf(
-                        json.getString("documentFormat")
-                    ),
-                    stampMode = StampModeV4.valueOf(
-                        json.getString("stampMode")
-                    ),
+                    documentFormat = DocumentFormatV4.valueOf(json.getString("documentFormat")),
+                    stampMode = StampModeV4.valueOf(json.getString("stampMode")),
                     originalDocSha256 = json.getString("originalDocSha256"),
                     issuerId = json.getString("issuerId"),
-                    originalPerceptualHash = json.optString(
-                        "originalPerceptualHash",
-                        ""
-                    ),
+                    originalPerceptualHash = json.optString("originalPerceptualHash", ""),
                     qrPlacement = qrPlacement,
                     signatureMeta = signatureMeta,
                     injectedArtifacts = artifacts,
-                    signatures = signatures
+                    signatures = signatures,
+                    finalManifestSignatureBase64 = json.optString("finalManifestSignatureBase64", "")
                 )
             } catch (_: Exception) {
                 null
@@ -349,7 +343,6 @@ data class ReceiptPayloadV4(
 
             append(signatureMeta?.signatureDigestSha256 ?: "none")
         }
-
         return canonical.toByteArray(Charsets.UTF_8)
     }
 
@@ -366,11 +359,7 @@ data class ReceiptPayloadV4(
             put("originalDocSha256", originalDocSha256)
             put("manifestSha256", manifestSha256)
             put("digitalSignatureBase64", digitalSignatureBase64)
-
-            put(
-                "integrityManifest",
-                JSONObject(integrityManifest.toJsonString())
-            )
+            put("integrityManifest", JSONObject(integrityManifest.toJsonString()))
 
             qrPlacement?.let {
                 put("qrPlacement", JSONObject().apply {
@@ -398,18 +387,15 @@ data class ReceiptPayloadV4(
     }
 
     companion object {
-
         fun fromQrJsonString(raw: String): ReceiptPayloadV4? {
             return try {
                 val json = JSONObject(raw)
-
                 val manifest = IntegrityManifestV4.fromJsonString(
                     json.getJSONObject("integrityManifest").toString()
                 ) ?: return null
 
                 val qrPlacement = if (json.has("qrPlacement")) {
                     val placement = json.getJSONObject("qrPlacement")
-
                     PlacementMetaV4(
                         pageIndex = placement.getInt("pageIndex"),
                         xRatio = placement.getDouble("xRatio"),
@@ -417,18 +403,13 @@ data class ReceiptPayloadV4(
                         widthRatio = placement.getDouble("widthRatio"),
                         heightRatio = placement.getDouble("heightRatio")
                     )
-                } else {
-                    null
-                }
+                } else null
 
                 val signatureMeta = if (json.has("signatureMeta")) {
                     val signature = json.getJSONObject("signatureMeta")
                     val placement = signature.getJSONObject("placement")
-
                     SignatureMetaV4(
-                        signatureDigestSha256 =
-                            signature.getString("signatureDigestSha256"),
-
+                        signatureDigestSha256 = signature.getString("signatureDigestSha256"),
                         placement = PlacementMetaV4(
                             pageIndex = placement.getInt("pageIndex"),
                             xRatio = placement.getDouble("xRatio"),
@@ -437,38 +418,23 @@ data class ReceiptPayloadV4(
                             heightRatio = placement.getDouble("heightRatio")
                         )
                     )
-                } else {
-                    null
-                }
+                } else null
 
                 ReceiptPayloadV4(
-                    version = json.optString(
-                        "version",
-                        RECEIPT_VERSION_V4
-                    ),
+                    version = json.optString("version", RECEIPT_VERSION_V4),
                     receiptId = json.getString("receiptId"),
                     issuerId = json.getString("issuerId"),
-                    publicKeyBase64 = json.optString(
-                        "publicKeyBase64",
-                        ""
-                    ),
+                    publicKeyBase64 = json.optString("publicKeyBase64", ""),
                     timestampMillis = json.getLong("timestampMillis"),
                     nonce = json.optString("nonce", ""),
-                    documentFormat = DocumentFormatV4.valueOf(
-                        json.getString("documentFormat")
-                    ),
-                    stampMode = StampModeV4.valueOf(
-                        json.getString("stampMode")
-                    ),
+                    documentFormat = DocumentFormatV4.valueOf(json.getString("documentFormat")),
+                    stampMode = StampModeV4.valueOf(json.getString("stampMode")),
                     integrityManifest = manifest,
                     originalDocSha256 = json.getString("originalDocSha256"),
                     manifestSha256 = json.getString("manifestSha256"),
                     qrPlacement = qrPlacement,
                     signatureMeta = signatureMeta,
-                    digitalSignatureBase64 = json.optString(
-                        "digitalSignatureBase64",
-                        ""
-                    )
+                    digitalSignatureBase64 = json.optString("digitalSignatureBase64", "")
                 )
             } catch (_: Exception) {
                 null
