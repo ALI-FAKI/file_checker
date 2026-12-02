@@ -29,7 +29,9 @@ object ImageStampProcessor {
         issuerId: String,
         outputFile: File,
         securityManager: ReceiptSecurityManager = ReceiptSecurityManager(),
-        integrityManager: RsV4IntegrityManager = RsV4IntegrityManager(securityManager)
+        integrityManager: RsV4IntegrityManager = RsV4IntegrityManager(securityManager),
+        documentFormat: DocumentFormatV4? = null,
+        createdAtMillis: Long = System.currentTimeMillis()
     ): IntegrityManifestV4 {
 
         val validationError = configuration.validate()
@@ -67,9 +69,11 @@ object ImageStampProcessor {
 
             val stampedDigest = securityManager.sha256Bytes(stampedBytes)
 
-            // Determine the original image format.
-            val detectedFormat = DocumentFormatV4.fromFileNameOrMime(originalImage.name, null)
-                ?: DocumentFormatV4.PNG
+            // Preserve the caller's logical format when provided so it matches the QR payload.
+            val resolvedFormat = documentFormat
+                ?: DocumentFormatV4.fromFileNameOrMime(originalImage.name, null).let { parsed ->
+                    if (parsed == DocumentFormatV4.UNKNOWN) DocumentFormatV4.PNG else parsed
+                }
 
             // Resolve the stamping mode.
             val stampMode = when {
@@ -93,10 +97,10 @@ object ImageStampProcessor {
                 null
             }
 
-            // Build the final manifest with the stamped-image artifact.
+            // Build the final manifest using the exact timestamp and format from the QR payload.
             val manifest = integrityManager.buildManifest(
                 receiptId = receiptId,
-                documentFormat = detectedFormat,
+                documentFormat = resolvedFormat,
                 stampMode = stampMode,
                 originalDocSha256 = originalDocSha256,
                 issuerId = issuerId,
@@ -108,7 +112,8 @@ object ImageStampProcessor {
                         identifier = "image_stamped_png",
                         digestSha256 = stampedDigest
                     )
-                )
+                ),
+                createdAtMillis = createdAtMillis
             )
 
             // Sign the completed manifest after all artifact hashes are known.
@@ -180,7 +185,7 @@ object ImageStampProcessor {
                 val canvas = Canvas(result)
 
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                
+
                 // Paint for the white QR background
                 val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.WHITE
@@ -207,7 +212,7 @@ object ImageStampProcessor {
                         throw IOException("Invalid QR code position.")
                     }
 
-                    // FIX: Draw a solid white background rectangle with padding
+                    // Draw a solid white background rectangle with padding
                     // to ensure the QR code has high contrast on any image.
                     val margin = (size * 0.05f).coerceAtLeast(10f)
                     val backgroundRect = RectF(
@@ -216,7 +221,7 @@ object ImageStampProcessor {
                         left + size + margin,
                         top + size + margin
                     )
-                    
+
                     canvas.drawRoundRect(backgroundRect, 8f, 8f, backgroundPaint)
 
                     canvas.drawBitmap(
