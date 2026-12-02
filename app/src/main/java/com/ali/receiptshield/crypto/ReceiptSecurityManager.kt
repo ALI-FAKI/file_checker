@@ -1,3 +1,4 @@
+
 package com.ali.receiptshield.crypto
 
 import android.graphics.Bitmap
@@ -25,7 +26,9 @@ class ReceiptSecurityManager(
 
     fun sha256Bytes(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        return digest.digest(bytes).joinToString("") { "%02x".format(it) }
+        return digest.digest(bytes).joinToString("") {
+            "%02x".format(it)
+        }
     }
 
     fun hashInputStream(input: InputStream): String {
@@ -39,18 +42,19 @@ class ReceiptSecurityManager(
             bytesRead = input.read(buffer)
         }
 
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return digest.digest().joinToString("") {
+            "%02x".format(it)
+        }
     }
 
     /**
      * Computes the stable manifest digest used by the QR payload.
      *
-     * Artifact records and signature records are excluded because they
-     * are only available after the document is stamped and co-signed.
-     *
-     * All stable identity and document metadata fields remain included.
+     * Artifact records and signature records are excluded.
      */
-    fun computeManifestSha256(manifest: IntegrityManifestV4): String {
+    fun computeManifestSha256(
+        manifest: IntegrityManifestV4
+    ): String {
         val stableManifest = manifest.copy(
             injectedArtifacts = emptyList(),
             signatures = emptyList()
@@ -62,12 +66,19 @@ class ReceiptSecurityManager(
     /**
      * Appends a new cryptographic signature to the manifest.
      *
-     * The signing bytes exclude the signatures list itself, so this
-     * can be called repeatedly for co-signing without invalidating
-     * earlier signatures.
+     * signerIssuerId identifies the person or organization
+     * performing this signing operation.
+     *
+     * IMPORTANT:
+     * The original manifest issuerId is never changed.
+     *
+     * The signatures list is excluded from signing bytes,
+     * allowing multiple signers to sign the same immutable
+     * manifest without invalidating previous signatures.
      */
     fun signFinalManifestV4(
-        manifest: IntegrityManifestV4
+        manifest: IntegrityManifestV4,
+        signerIssuerId: String = manifest.issuerId
     ): IntegrityManifestV4 {
 
         require(manifest.version == RECEIPT_VERSION_V4) {
@@ -82,8 +93,16 @@ class ReceiptSecurityManager(
             "Manifest issuer ID is missing."
         }
 
+        val safeSignerIssuerId = signerIssuerId.trim()
+
+        require(safeSignerIssuerId.isNotBlank()) {
+            "Signer issuer ID is missing."
+        }
+
         require(
-            SHA256_REGEX.matches(manifest.originalDocSha256.lowercase())
+            SHA256_REGEX.matches(
+                manifest.originalDocSha256.lowercase()
+            )
         ) {
             "Manifest original document hash is invalid."
         }
@@ -98,14 +117,19 @@ class ReceiptSecurityManager(
             }
 
             require(
-                SHA256_REGEX.matches(artifact.digestSha256.lowercase())
+                SHA256_REGEX.matches(
+                    artifact.digestSha256.lowercase()
+                )
             ) {
                 "Manifest contains an invalid artifact digest: ${artifact.identifier}"
             }
         }
 
         return try {
-            val signingBytes = manifest.toFinalManifestSigningBytes()
+
+            // All co-signers sign exactly the same manifest content.
+            val signingBytes =
+                manifest.toFinalManifestSigningBytes()
 
             val signature = keyManager.sign(signingBytes)
 
@@ -123,16 +147,19 @@ class ReceiptSecurityManager(
             }
 
             val newSignature = ManifestSignatureV4(
-                issuerId = manifest.issuerId.trim(),
+                issuerId = safeSignerIssuerId,
                 publicKeyBase64 = publicKey,
                 signatureBase64 = signature,
                 signedAtMillis = System.currentTimeMillis()
             )
 
+            // Preserve the original manifest and append the signature.
             manifest.copy(
                 signatures = manifest.signatures + newSignature
             )
+
         } catch (e: Exception) {
+
             Log.e(TAG, "Final manifest signing failed", e)
 
             throw IllegalStateException(
@@ -147,9 +174,8 @@ class ReceiptSecurityManager(
     /**
      * Verifies every signature in the manifest.
      *
-     * The `publicKeyBase64` parameter is intentionally kept for API
-     * compatibility with callers that pass the QR payload's public key.
-     * Each signature is now verified against its own embedded public key.
+     * Each signature is checked against its own embedded
+     * public key.
      */
     fun verifyFinalManifestSignatureV4(
         manifest: IntegrityManifestV4,
@@ -189,9 +215,16 @@ class ReceiptSecurityManager(
             }
         }
 
-        val signingBytes = manifest.toFinalManifestSigningBytes()
+        val signingBytes =
+            manifest.toFinalManifestSigningBytes()
 
         for (sig in manifest.signatures) {
+
+            if (sig.issuerId.isBlank()) {
+                Log.w(TAG, "Signature has an empty issuer ID")
+                return false
+            }
+
             if (sig.publicKeyBase64.isBlank()) {
                 Log.w(
                     TAG,
@@ -215,7 +248,11 @@ class ReceiptSecurityManager(
                     publicKeyBase64 = sig.publicKeyBase64
                 )
             } catch (e: Exception) {
-                Log.w(TAG, "Signature verification threw for ${sig.issuerId}", e)
+                Log.w(
+                    TAG,
+                    "Signature verification threw for ${sig.issuerId}",
+                    e
+                )
                 false
             }
 
@@ -271,11 +308,13 @@ class ReceiptSecurityManager(
                 hashBits.toString().chunked(4).joinToString("") {
                     Integer.parseInt(it, 2).toString(16)
                 }
+
             } finally {
                 if (resized !== bitmap) {
                     resized.recycle()
                 }
             }
+
         } catch (e: Exception) {
             Log.w(TAG, "Perceptual hash failed: ${e.message}")
             ""
@@ -299,6 +338,7 @@ class ReceiptSecurityManager(
                 val val2 = Integer.parseInt(hash2[i].toString(), 16)
 
                 distance += Integer.bitCount(val1 xor val2)
+
             } catch (_: Exception) {
                 return false
             }
@@ -337,7 +377,9 @@ class ReceiptSecurityManager(
             "timestampMillis must be positive. Got: $timestampMillis"
         }
 
-        val safeIssuerId = issuerId.trim().ifEmpty { "UNKNOWN" }
+        val safeIssuerId = issuerId.trim().ifEmpty {
+            "UNKNOWN"
+        }
 
         val publicKey = try {
             keyManager.getPublicKeyBase64()
@@ -358,8 +400,8 @@ class ReceiptSecurityManager(
             )
         }
 
-        // This digest excludes post-stamping artifact records and signatures.
-        val manifestSha256 = computeManifestSha256(integrityManifest)
+        val manifestSha256 =
+            computeManifestSha256(integrityManifest)
 
         val unsignedPayload = ReceiptPayloadV4(
             version = RECEIPT_VERSION_V4,
@@ -380,7 +422,8 @@ class ReceiptSecurityManager(
             digitalSignatureBase64 = ""
         )
 
-        val canonicalBytes = unsignedPayload.toCanonicalSigningBytes()
+        val canonicalBytes =
+            unsignedPayload.toCanonicalSigningBytes()
 
         val signature = try {
             signCanonicalBytes(canonicalBytes)
@@ -422,7 +465,8 @@ class ReceiptSecurityManager(
             return false
         }
 
-        val canonicalBytes = payload.toCanonicalSigningBytes()
+        val canonicalBytes =
+            payload.toCanonicalSigningBytes()
 
         return verifyCanonicalBytes(
             canonicalBytes = canonicalBytes,
@@ -444,6 +488,7 @@ class ReceiptSecurityManager(
             } else {
                 null
             }
+
         } catch (_: Exception) {
             null
         }
@@ -508,6 +553,7 @@ class ReceiptSecurityManager(
             ).apply {
                 setPixels(pixels, 0, width, 0, 0, width, height)
             }
+
         } catch (_: Throwable) {
             null
         }
@@ -599,6 +645,7 @@ class ReceiptSecurityManager(
             } finally {
                 cropped.recycle()
             }
+
         } catch (e: Exception) {
             Log.w(TAG, "Robust QR decoding failed: ${e.message}")
             null
