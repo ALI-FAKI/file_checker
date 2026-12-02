@@ -374,10 +374,15 @@ class ReceiptSecurityManager(
             "timestampMillis must be positive. Got: $timestampMillis"
         }
 
-        val safeIssuerId = issuerId.trim().ifEmpty { "UNKNOWN" }
+        val safeIssuerId = issuerId.trim()
+        require(safeIssuerId.isNotBlank()) {
+            "Issuer ID is required to create an RS_V4 stamp."
+        }
 
+        // New RS_V4 stamps use the same issuer-specific key that is exported
+        // in the issuer registration package and used for co-signatures.
         val publicKey = try {
-            keyManager.getPublicKeyBase64()
+            keyManager.getPublicKeyBase64(safeIssuerId)
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to get public key from AndroidKeyStore", e)
 
@@ -420,7 +425,7 @@ class ReceiptSecurityManager(
         val canonicalBytes = unsignedPayload.toCanonicalSigningBytes()
 
         val signature = try {
-            signCanonicalBytes(canonicalBytes)
+            keyManager.sign(canonicalBytes, safeIssuerId)
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to sign canonical bytes", e)
 
