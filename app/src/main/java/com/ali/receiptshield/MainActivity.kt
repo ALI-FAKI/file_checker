@@ -881,7 +881,8 @@ class MainActivity : AppCompatActivity() {
                             originalBytes = originalBytes, receiptId = receiptId, originalDocSha256 = originalHash,
                             issuerId = issuer, stampMode = stampModeV4, qrBitmap = qrBitmap,
                             qrPlacement = if (mode.includesQr) qrPlacement else null, signature = documentSignature,
-                            signatureMeta = signatureMeta, outputFile = outputFile
+                            signatureMeta = signatureMeta, outputFile = outputFile,
+                            createdAtMillis = timestamp
                         )
                     }
 
@@ -926,7 +927,7 @@ class MainActivity : AppCompatActivity() {
                             originalBytes = docxInputBytes, receiptId = receiptId, originalDocSha256 = originalHash,
                             issuerId = issuer, stampMode = stampModeV4, qrBitmap = qrBitmap,
                             qrPlacement = if (mode.includesQr) qrPlacement else null, signatureMeta = signatureMeta,
-                            outputFile = outputFile
+                            outputFile = outputFile, createdAtMillis = timestamp
                         )
                     }
 
@@ -971,7 +972,8 @@ class MainActivity : AppCompatActivity() {
                             ImageStampProcessor.stampImageV4(
                                 originalImage = sourceFile, qrBitmap = qrBitmap, configuration = configuration,
                                 receiptId = receiptId, originalDocSha256 = originalHash, issuerId = issuer,
-                                outputFile = outputFile, securityManager = securityManager, integrityManager = integrityManager
+                                outputFile = outputFile, securityManager = securityManager, integrityManager = integrityManager,
+                                documentFormat = formatV4, createdAtMillis = timestamp
                             )
                         }
                     } finally {
