@@ -29,6 +29,10 @@
             android:exported="false" />
 
         <activity
+            android:name=".cosign.CoSignActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".signature.SignatureEditorActivity"
             android:exported="false" />
 
