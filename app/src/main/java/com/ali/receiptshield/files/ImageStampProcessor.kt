@@ -31,7 +31,8 @@ object ImageStampProcessor {
         securityManager: ReceiptSecurityManager = ReceiptSecurityManager(),
         integrityManager: RsV4IntegrityManager = RsV4IntegrityManager(securityManager),
         documentFormat: DocumentFormatV4? = null,
-        createdAtMillis: Long = System.currentTimeMillis()
+        createdAtMillis: Long = System.currentTimeMillis(),
+        requiredCoSigners: List<String> = emptyList()
     ): IntegrityManifestV4 {
 
         val validationError = configuration.validate()
@@ -113,7 +114,8 @@ object ImageStampProcessor {
                         digestSha256 = stampedDigest
                     )
                 ),
-                createdAtMillis = createdAtMillis
+                createdAtMillis = createdAtMillis,
+                requiredCoSigners = requiredCoSigners
             )
 
             // Sign the completed manifest after all artifact hashes are known.
