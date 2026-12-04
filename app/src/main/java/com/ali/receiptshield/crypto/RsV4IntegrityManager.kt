@@ -61,7 +61,8 @@ class RsV4IntegrityManager(
         qrPlacement: PlacementMetaV4?,
         signatureMeta: SignatureMetaV4?,
         injectedArtifacts: List<InjectedArtifactV4>,
-        createdAtMillis: Long = System.currentTimeMillis()
+        createdAtMillis: Long = System.currentTimeMillis(),
+        requiredCoSigners: List<String> = emptyList()
     ): IntegrityManifestV4 = IntegrityManifestV4(
         version = RECEIPT_VERSION_V4,
         receiptId = receiptId.trim(),
@@ -70,6 +71,10 @@ class RsV4IntegrityManager(
         originalDocSha256 = originalDocSha256.lowercase().trim(),
         issuerId = issuerId.trim(),
         createdAtMillis = createdAtMillis,
+        requiredCoSigners = requiredCoSigners
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct(),
         qrPlacement = qrPlacement,
         signatureMeta = signatureMeta,
         injectedArtifacts = injectedArtifacts
