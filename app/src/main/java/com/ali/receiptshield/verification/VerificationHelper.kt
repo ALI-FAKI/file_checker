@@ -399,6 +399,45 @@ class VerificationHelper(
                 )
             }
 
+            // 8. Required co-signers. The document is authentic at this point,
+            // but it is only COMPLETE once every required signer has signed.
+            // Every signature present was already verified and trust-checked above.
+            val missingCoSigners = manifest.missingRequiredCoSigners()
+            if (missingCoSigners.isNotEmpty()) {
+                val requiredCount = manifest.requiredCoSigners.size
+                val signedCount = requiredCount - missingCoSigners.size
+                val waitingFor = missingCoSigners.joinToString(", ")
+
+                return@withContext outcome(
+                    status = VerificationStatus.PENDING_COSIGNATURES,
+                    title = "AUTHENTIC — CO-SIGNATURES PENDING",
+                    message = """
+                        This document is authentic and has not been tampered with, but it is not complete yet.
+
+                        File: $fileName
+                        Receipt ID: ${payload.receiptId}
+                        Started by: ${payload.issuerId}
+                        Recorded issue date: $issueDate
+
+                        Required co-signers signed: $signedCount of $requiredCount
+                        Still waiting for: $waitingFor
+
+                        RESULT: INCOMPLETE — AWAITING CO-SIGNATURES.
+                    """.trimIndent(),
+                    color = Color.rgb(245, 124, 0),
+                    isVerified = false
+                )
+            }
+
+            val coSignSummary = when {
+                manifest.requiredCoSigners.isNotEmpty() ->
+                    "${manifest.signatures.size} VALID AND TRUSTED (all ${manifest.requiredCoSigners.size} required co-signers have signed)"
+                manifest.signatures.isEmpty() ->
+                    "NONE RECORDED (legacy RS_V4)"
+                else ->
+                    "${manifest.signatures.size} VALID AND TRUSTED"
+            }
+
             // Build the VERIFIED message, with a DOCX-specific honesty note.
             val verifiedBase = """
                 $RECEIPT_VERSION_V4 verification succeeded.
@@ -413,7 +452,7 @@ class VerificationHelper(
                 - Trusted issuer registration: CONFIRMED
                 - QR-to-document manifest binding: VERIFIED
                 - Format integrity (${format.name}): INTACT
-                - Manifest co-signatures: ${if (manifest.signatures.isEmpty()) "NONE RECORDED (legacy RS_V4)" else "${manifest.signatures.size} VALID AND TRUSTED"}
+                - Manifest co-signatures: $coSignSummary
 
                 RESULT: VERIFIED.
             """.trimIndent()
