@@ -22,6 +22,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import com.ali.receiptshield.cosign.CoSignActivity
 import com.ali.receiptshield.crypto.DocumentFormatV4
 import com.ali.receiptshield.crypto.IntegrityManifestV4
 import com.ali.receiptshield.crypto.RECEIPT_VERSION_V4
@@ -90,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingOriginalHash: String = ""
     private var pendingIssuer: String = ""
     private var pendingTimestamp: Long = 0L
+    private var pendingRequiredCoSigners: List<String> = emptyList()
 
     private val dateFormatter by lazy {
         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
@@ -105,9 +107,48 @@ class MainActivity : AppCompatActivity() {
             uri?.let { runVerification(it) }
         }
 
-    private val pickFileToCoSign =
+    // Signers chosen on the Co-Sign screen. Held only until the file picker
+    // returns, then cleared, so a normal stamp can never pick them up by accident.
+    private var coSignSignersForPicker: List<String> = emptyList()
+
+    private val pickFileToStartCoSign =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            uri?.let { runCoSign(it) }
+            val signers = coSignSignersForPicker
+            coSignSignersForPicker = emptyList()
+            if (uri != null && signers.isNotEmpty()) {
+                promptStampOptions(uri, signers)
+            }
+        }
+
+    // The separate Co-Sign screen. It either returns the signers who must sign a
+    // new document, or the path of a file it just signed so we can verify it.
+    private val coSignLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
+            val data = result.data ?: return@registerForActivityResult
+
+            val signers = data.getStringArrayListExtra(CoSignActivity.EXTRA_REQUIRED_SIGNERS)
+            val verifyPath = data.getStringExtra(CoSignActivity.EXTRA_VERIFY_FILE_PATH)
+
+            when {
+                !signers.isNullOrEmpty() -> {
+                    binding.bottomNav.selectedItemId = R.id.nav_stamp
+                    coSignSignersForPicker = signers.toList()
+                    pickFileToStartCoSign.launch("*/*")
+                }
+                !verifyPath.isNullOrBlank() -> {
+                    val file = File(verifyPath)
+                    if (file.exists()) {
+                        binding.bottomNav.selectedItemId = R.id.nav_verify
+                        val safeUri = FileProvider.getUriForFile(
+                            this,
+                            "${packageName}.fileprovider",
+                            file
+                        )
+                        runVerification(safeUri)
+                    }
+                }
+            }
         }
 
     // LIVE CAMERA SCANNER
@@ -300,7 +341,7 @@ class MainActivity : AppCompatActivity() {
         settingsSection.addView(button, params)
     }
 
-    private fun promptStampOptions(uri: Uri) {
+    private fun promptStampOptions(uri: Uri, requiredCoSigners: List<String> = emptyList()) {
         try {
             val fileName = fileHelper.getFileName(uri)
             val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
@@ -311,15 +352,28 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
+            // A co-signed document must carry a QR code: signature-only stamps have
+            // no cryptographic proof, so they cannot hold a co-signer requirement.
+            val coSignRequested = requiredCoSigners.isNotEmpty()
+            val labels = if (coSignRequested) {
+                arrayOf("QR Code Only", "QR Code + Signature")
+            } else {
+                arrayOf("QR Code Only", "Signature Only", "QR Code + Signature")
+            }
+
             AlertDialog.Builder(this)
-                .setTitle("Choose stamping method")
-                .setItems(arrayOf("QR Code Only", "Signature Only", "QR Code + Signature")) { _, selected ->
-                    val mode = when (selected) {
-                        0 -> StampMode.QR_ONLY
-                        1 -> StampMode.SIGNATURE_ONLY
-                        else -> StampMode.QR_AND_SIGNATURE
+                .setTitle(if (coSignRequested) "Co-signed document: choose method" else "Choose stamping method")
+                .setItems(labels) { _, selected ->
+                    val mode = if (coSignRequested) {
+                        if (selected == 0) StampMode.QR_ONLY else StampMode.QR_AND_SIGNATURE
+                    } else {
+                        when (selected) {
+                            0 -> StampMode.QR_ONLY
+                            1 -> StampMode.SIGNATURE_ONLY
+                            else -> StampMode.QR_AND_SIGNATURE
+                        }
                     }
-                    beginStampWorkflow(uri, extension, mode)
+                    beginStampWorkflow(uri, extension, mode, requiredCoSigners)
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
@@ -329,8 +383,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun beginStampWorkflow(uri: Uri, extension: String, mode: StampMode) {
+    private fun beginStampWorkflow(
+        uri: Uri,
+        extension: String,
+        mode: StampMode,
+        requiredCoSigners: List<String> = emptyList()
+    ) {
         clearPendingWorkflow()
+        pendingRequiredCoSigners = requiredCoSigners
         pendingStampUri = uri
         pendingStampExtension = extension
         pendingStampMode = mode
@@ -362,7 +422,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 if (existingManifest != null) {
-                    throw Exception("This document is already stamped. Please use the 'Co-Sign an Existing Document' button instead.")
+                    throw Exception("This document is already stamped. To add your signature, open the Co-Sign tab and choose 'Add my signature'.")
                 }
 
                 val hash = withContext(Dispatchers.Default) {
@@ -388,148 +448,6 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 clearPendingWorkflow()
                 showLoading(false, "Error: ${e.message ?: "Unable to prepare file"}")
-            }
-        }
-    }
-
-    private fun runCoSign(fileUri: Uri) {
-        lifecycleScope.launch {
-            showLoading(true, "Verifying document before co-signing...")
-
-            try {
-                val fileName = fileHelper.getFileName(fileUri)
-
-                // Validate the complete RS_V4 document before modifying it.
-                // This verifies the original QR signature, QR/manifest binding,
-                // document integrity, and trust status of the original issuer
-                // and any co-signers already present.
-                val preflight = verificationHelper.verifyStampedFile(fileUri, fileName)
-                if (!preflight.isVerified) {
-                    throw Exception(
-                        "This document did not pass ReceiptShield verification. " +
-                            "Co-signing was stopped to protect its authenticity.\n\n" +
-                            preflight.message
-                    )
-                }
-
-                val fileBytes = withContext(Dispatchers.IO) {
-                    contentResolver.openInputStream(fileUri)?.use { it.readBytes() }
-                        ?: throw Exception("Cannot read selected file")
-                }
-
-                if (fileBytes.isEmpty()) {
-                    throw Exception("The selected file is empty.")
-                }
-
-                val format = DocumentFormatV4.fromFileNameOrMime(fileName, contentResolver.getType(fileUri))
-
-                // 1. Extract Manifest
-                val manifest: IntegrityManifestV4? = withContext(Dispatchers.Default) {
-                    when (format) {
-                        DocumentFormatV4.PDF -> integrityManager.extractManifestFromPdfBytes(fileBytes)
-                        DocumentFormatV4.DOCX -> integrityManager.extractManifestFromDocxBytes(fileBytes)
-                        DocumentFormatV4.PNG,
-                        DocumentFormatV4.JPG,
-                        DocumentFormatV4.JPEG,
-                        DocumentFormatV4.WEBP,
-                        DocumentFormatV4.BMP -> integrityManager.extractManifestAndCleanImageBytes(fileBytes)?.second
-                        else -> null
-                    }
-                }
-                if (manifest == null) {
-                    throw Exception("No ReceiptShield manifest found in this file.")
-                }
-
-                // 2. Verify existing signatures on the manifest
-                // A freshly stamped RS_V4 document may legitimately have no
-                // manifest-level co-signatures yet. Its original QR signature
-                // and manifest binding were already checked by preflight above.
-                // If co-signatures exist, every one must verify before appending.
-                val signaturesValid = withContext(Dispatchers.Default) {
-                    manifest.signatures.isEmpty() ||
-                        securityManager.verifyFinalManifestSignatureV4(manifest, "")
-                }
-                if (!signaturesValid) {
-                    throw Exception("One or more existing co-signatures are invalid. Cannot co-sign.")
-                }
-
-                showLoading(true, "Adding your signature...")
-
-                // 3. Append our signature using the current active issuer ID
-                val activeIssuer = repository.getIssuerId().trim()
-                if (activeIssuer.isBlank()) {
-                    throw Exception("No active issuer is configured. Register or select an issuer before co-signing.")
-                }
-
-                if (manifest.signatures.any { it.issuerId == activeIssuer }) {
-                    throw Exception("Issuer '$activeIssuer' has already co-signed this document.")
-                }
-
-                // Keep the original manifest issuerId unchanged. The active issuer
-                // is recorded only on this new co-signature.
-                val newManifest = withContext(Dispatchers.Default) {
-                    securityManager.signFinalManifestV4(
-                        manifest = manifest,
-                        signerIssuerId = activeIssuer
-                    )
-                }
-
-                // 4. Embed the updated manifest
-                val updatedBytes = withContext(Dispatchers.IO) {
-                    when (format) {
-                        DocumentFormatV4.PDF -> integrityManager.updateManifestInPdfBytes(fileBytes, newManifest)
-                        DocumentFormatV4.DOCX -> integrityManager.updateManifestInDocxBytes(fileBytes, newManifest)
-                        DocumentFormatV4.PNG,
-                        DocumentFormatV4.JPG,
-                        DocumentFormatV4.JPEG,
-                        DocumentFormatV4.WEBP,
-                        DocumentFormatV4.BMP -> integrityManager.updateManifestInImageBytes(fileBytes, newManifest)
-                        else -> throw Exception("Unsupported format for co-signing")
-                    }
-                }
-
-                // 5. Save the file
-                val cleanBase = fileName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_")
-                val ext = fileName.substringAfterLast('.', "").ifBlank {
-                    when (format) {
-                        DocumentFormatV4.PDF -> "pdf"
-                        DocumentFormatV4.DOCX -> "docx"
-                        else -> "png"
-                    }
-                }
-                val outputFile = File(
-                    fileHelper.createStampsDirectory(),
-                    "${cleanBase}_CoSigned_${System.currentTimeMillis()}.$ext"
-                )
-
-                withContext(Dispatchers.IO) {
-                    outputFile.writeBytes(updatedBytes)
-                }
-
-                showLoading(false, null)
-
-                // 6. Show success dialog
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Co-Sign Successful")
-                    .setMessage(
-                        "You have successfully co-signed this document.\n\n" +
-                            "It now has ${newManifest.signatures.size} signatures.\n\n" +
-                            "Saved as: ${outputFile.name}"
-                    )
-                    .setPositiveButton("Verify Now") { _, _ ->
-                        val safeUri = FileProvider.getUriForFile(
-                            this@MainActivity,
-                            "${packageName}.fileprovider",
-                            outputFile
-                        )
-                        runVerification(safeUri)
-                    }
-                    .setNegativeButton("Close", null)
-                    .show()
-
-            } catch (e: Exception) {
-                showLoading(false, null)
-                Toast.makeText(this@MainActivity, "Co-Sign Failed: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -620,7 +538,8 @@ class MainActivity : AppCompatActivity() {
             qrPlacement = pendingQrPlacement,
             originalHash = pendingOriginalHash,
             issuer = issuer,
-            timestamp = timestamp
+            timestamp = timestamp,
+            requiredCoSigners = pendingRequiredCoSigners
         )
 
         clearPendingWorkflow()
@@ -642,12 +561,18 @@ class MainActivity : AppCompatActivity() {
         pendingOriginalHash = ""
         pendingIssuer = ""
         pendingTimestamp = 0L
+        pendingRequiredCoSigners = emptyList()
     }
 
     private fun setupNavigation() {
         binding.bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
                 R.id.nav_stamp -> { showSection("stamp"); true }
+                R.id.nav_cosign -> {
+                    // Opens its own screen. Returning false keeps the current tab highlighted.
+                    coSignLauncher.launch(Intent(this, CoSignActivity::class.java))
+                    false
+                }
                 R.id.nav_verify -> { showSection("verify"); true }
                 R.id.nav_history -> { renderStampedFiles(); showSection("history"); true }
                 R.id.nav_settings -> { binding.tvIssuerSavedMsg.text = ""; showSection("settings"); true }
@@ -662,9 +587,7 @@ class MainActivity : AppCompatActivity() {
         binding.sectionHistory.visibility = if (section == "history") View.VISIBLE else View.GONE
         binding.sectionSettings.visibility = if (section == "settings") View.VISIBLE else View.GONE
         binding.scrollContent.scrollTo(0, 0)
-    }
-
-    private fun setupActions() {
+    }    private fun setupActions() {
         binding.btnCreateStamp.setOnClickListener { pickFileForStamp.launch("*/*") }
         binding.btnVerifyDoc.setOnClickListener { pickFileToVerify.launch("*/*") }
 
@@ -675,11 +598,6 @@ class MainActivity : AppCompatActivity() {
             } else {
                 launchLiveScanner()
             }
-        }
-
-        // CO-SIGN BUTTON (Now in the Stamp Section)
-        binding.btnCoSign.setOnClickListener {
-            pickFileToCoSign.launch("*/*")
         }
 
         // 3-DOT MENU LOGIC
@@ -779,7 +697,8 @@ class MainActivity : AppCompatActivity() {
         qrPlacement: QrPlacement,
         originalHash: String,
         issuer: String,
-        timestamp: Long
+        timestamp: Long,
+        requiredCoSigners: List<String> = emptyList()
     ) {
         lifecycleScope.launch {
             showLoading(true, "Processing selected file...")
@@ -800,6 +719,17 @@ class MainActivity : AppCompatActivity() {
                 if (originalBytes.isEmpty()) throw Exception("The selected file is empty")
 
                 val formatV4 = DocumentFormatV4.fromFileNameOrMime(fileName, mime)
+
+                // Required co-signers (empty for a normal single-signer stamp).
+                // Worked out once here so the QR's manifest and the embedded manifest
+                // always carry exactly the same list.
+                val coSigners = requiredCoSigners
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() && it != issuer.trim() }
+                    .distinct()
+                if (coSigners.isNotEmpty() && !mode.includesQr) {
+                    throw Exception("A co-signed document needs a QR code. Choose QR Code Only or QR Code + Signature.")
+                }
 
                 decodedBitmap = withContext(Dispatchers.Default) {
                     BitmapFactory.decodeByteArray(originalBytes, 0, originalBytes.size)
@@ -862,7 +792,8 @@ class MainActivity : AppCompatActivity() {
                         val provisionalManifest = integrityManager.buildManifest(
                             receiptId = receiptId, documentFormat = DocumentFormatV4.PDF, stampMode = stampModeV4,
                             originalDocSha256 = originalHash, issuerId = issuer, qrPlacement = qrPlacementMeta,
-                            signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp
+                            signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp,
+                            requiredCoSigners = coSigners
                         )
 
                         val payloadV4 = securityManager.createStampV4(
@@ -882,7 +813,7 @@ class MainActivity : AppCompatActivity() {
                             issuerId = issuer, stampMode = stampModeV4, qrBitmap = qrBitmap,
                             qrPlacement = if (mode.includesQr) qrPlacement else null, signature = documentSignature,
                             signatureMeta = signatureMeta, outputFile = outputFile,
-                            createdAtMillis = timestamp
+                            createdAtMillis = timestamp, requiredCoSigners = coSigners
                         )
                     }
 
@@ -908,7 +839,8 @@ class MainActivity : AppCompatActivity() {
                         val provisionalManifest = integrityManager.buildManifest(
                             receiptId = receiptId, documentFormat = DocumentFormatV4.DOCX, stampMode = stampModeV4,
                             originalDocSha256 = originalHash, issuerId = issuer, qrPlacement = qrPlacementMeta,
-                            signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp
+                            signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp,
+                            requiredCoSigners = coSigners
                         )
 
                         val payloadV4 = securityManager.createStampV4(
@@ -927,7 +859,8 @@ class MainActivity : AppCompatActivity() {
                             originalBytes = docxInputBytes, receiptId = receiptId, originalDocSha256 = originalHash,
                             issuerId = issuer, stampMode = stampModeV4, qrBitmap = qrBitmap,
                             qrPlacement = if (mode.includesQr) qrPlacement else null, signatureMeta = signatureMeta,
-                            outputFile = outputFile, createdAtMillis = timestamp
+                            outputFile = outputFile, createdAtMillis = timestamp,
+                            requiredCoSigners = coSigners
                         )
                     }
 
@@ -950,7 +883,8 @@ class MainActivity : AppCompatActivity() {
                             val provisionalManifest = integrityManager.buildManifest(
                                 receiptId = receiptId, documentFormat = formatV4, stampMode = stampModeV4,
                                 originalDocSha256 = originalHash, issuerId = issuer, qrPlacement = qrPlacementMeta,
-                                signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp
+                                signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp,
+                            requiredCoSigners = coSigners
                             )
 
                             val payloadV4 = securityManager.createStampV4(
@@ -973,7 +907,8 @@ class MainActivity : AppCompatActivity() {
                                 originalImage = sourceFile, qrBitmap = qrBitmap, configuration = configuration,
                                 receiptId = receiptId, originalDocSha256 = originalHash, issuerId = issuer,
                                 outputFile = outputFile, securityManager = securityManager, integrityManager = integrityManager,
-                                documentFormat = formatV4, createdAtMillis = timestamp
+                                documentFormat = formatV4, createdAtMillis = timestamp,
+                                requiredCoSigners = coSigners
                             )
                         }
                     } finally {
@@ -1007,7 +942,10 @@ class MainActivity : AppCompatActivity() {
                     StampMode.QR_AND_SIGNATURE -> "QR Code + Signature ($RECEIPT_VERSION_V4)"
                 }
 
-                binding.tvStatus.text = "Stamp Processed!\n\nFile: $fileName\nOutput: ${outputFile.name}\nMode: $modeDescription\nIssuer: $issuer\nDate: ${dateFormatter.format(Date(timestamp))}\nSHA-256: ${originalHash.take(24)}..."
+                val coSignNote = if (coSigners.isEmpty()) "" else
+                    "\n\nRequired co-signers: ${coSigners.joinToString(", ")}\nNext: send this file to them. Each person opens Co-Sign, then Add my signature."
+
+                binding.tvStatus.text = "Stamp Processed!\n\nFile: $fileName\nOutput: ${outputFile.name}\nMode: $modeDescription\nIssuer: $issuer\nDate: ${dateFormatter.format(Date(timestamp))}\nSHA-256: ${originalHash.take(24)}...$coSignNote"
 
                 renderStampedFiles()
                 showLoading(false, null)
