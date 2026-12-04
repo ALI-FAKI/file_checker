@@ -69,7 +69,8 @@ enum class VerificationStatus {
     SIGNATURE_ONLY_NO_CRYPTO_PROOF,
     INVALID_DIGITAL_SIGNATURE,
     QR_DOES_NOT_BELONG_TO_DOCUMENT,
-    SIGNATURE_VALID_ISSUER_UNTRUSTED
+    SIGNATURE_VALID_ISSUER_UNTRUSTED,
+    PENDING_COSIGNATURES
 }
 
 data class PlacementMetaV4(
@@ -108,6 +109,12 @@ data class IntegrityManifestV4(
     val originalDocSha256: String,
     val issuerId: String,
     val originalPerceptualHash: String = "",
+
+    // Issuer IDs that must co-sign this document before it is complete.
+    // Empty for normal single-signer stamps. Written to JSON only when
+    // non-empty, so documents without co-signers are byte-for-byte unchanged.
+    val requiredCoSigners: List<String> = emptyList(),
+
     val qrPlacement: PlacementMetaV4? = null,
     val signatureMeta: SignatureMetaV4? = null,
     val injectedArtifacts: List<InjectedArtifactV4> = emptyList(),
@@ -120,6 +127,15 @@ data class IntegrityManifestV4(
     // can still be verified after upgrading the app.
     val finalManifestSignatureBase64: String = ""
 ) {
+
+    /**
+     * Required co-signers that have not signed yet.
+     * A signature counts only if its issuerId matches the required ID.
+     */
+    fun missingRequiredCoSigners(): List<String> =
+        requiredCoSigners.filter { required ->
+            signatures.none { it.issuerId.trim() == required.trim() }
+        }
 
     /**
      * Complete serialized manifest, including signatures and the
@@ -163,6 +179,12 @@ data class IntegrityManifestV4(
             put("originalDocSha256", originalDocSha256)
             put("issuerId", issuerId)
             put("originalPerceptualHash", originalPerceptualHash)
+
+            if (requiredCoSigners.isNotEmpty()) {
+                val requiredArray = JSONArray()
+                requiredCoSigners.forEach { requiredArray.put(it) }
+                put("requiredCoSigners", requiredArray)
+            }
 
             qrPlacement?.let {
                 put("qrPlacement", JSONObject().apply {
@@ -267,6 +289,15 @@ data class IntegrityManifestV4(
                     }
                 }
 
+                val requiredCoSigners = mutableListOf<String>()
+                if (json.has("requiredCoSigners")) {
+                    val array = json.getJSONArray("requiredCoSigners")
+                    for (i in 0 until array.length()) {
+                        val id = array.optString(i, "").trim()
+                        if (id.isNotBlank()) requiredCoSigners.add(id)
+                    }
+                }
+
                 val signatures = mutableListOf<ManifestSignatureV4>()
                 if (json.has("signatures")) {
                     val array = json.getJSONArray("signatures")
@@ -292,6 +323,7 @@ data class IntegrityManifestV4(
                     originalDocSha256 = json.getString("originalDocSha256"),
                     issuerId = json.getString("issuerId"),
                     originalPerceptualHash = json.optString("originalPerceptualHash", ""),
+                    requiredCoSigners = requiredCoSigners,
                     qrPlacement = qrPlacement,
                     signatureMeta = signatureMeta,
                     injectedArtifacts = artifacts,
