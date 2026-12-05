@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -20,16 +22,20 @@ import com.ali.receiptshield.files.DocumentStampHelper
 import com.ali.receiptshield.files.StampFileHelper
 import com.ali.receiptshield.verification.VerificationHelper
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.coroutines.resume
 
 /**
  * The Co-Sign hub. Kept separate from the single-file stamp screen.
  *
- * 1. Start a co-signed document: pick who must sign, then hand back to the
- *    main screen, which runs the normal stamp flow with that list attached.
- * 2. Add my signature: verify a received file, then sign it.
+ * 1. Start a co-signed document: pick who must sign (from people you already know,
+ *    or just type their ID), then hand back to the main screen, which runs the
+ *    normal stamp flow with that list attached.
+ * 2. Add my signature: verify a received file, then sign it. If someone on the
+ *    file is new to this phone, ask once, right here, whether to trust them.
  * 3. Check status: see who has signed and who is still missing.
  */
 class CoSignActivity : AppCompatActivity() {
@@ -54,6 +60,8 @@ class CoSignActivity : AppCompatActivity() {
 
     private val dateFormatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
     private var lastResult: CoSignResult? = null
+    private var lastCheckedUri: Uri? = null
+    private var statusUntrusted: UntrustedSigner? = null
 
     private val pickFileToSign =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -90,6 +98,7 @@ class CoSignActivity : AppCompatActivity() {
             securityManager = securityManager,
             integrityManager = integrityManager,
             verificationHelper = verificationHelper,
+            trustedIssuerRegistry = trustedIssuerRegistry,
             repository = repository,
             fileHelper = fileHelper
         )
@@ -117,6 +126,8 @@ class CoSignActivity : AppCompatActivity() {
             )
             finish()
         }
+
+        binding.btnTrustResult.setOnClickListener { trustFromStatus() }
     }
 
     override fun onResume() {
@@ -131,44 +142,49 @@ class CoSignActivity : AppCompatActivity() {
     private fun startCoSignedDocument() {
         val activeIssuer = repository.getIssuerId().trim()
 
-        // Co-signers are chosen from the trusted issuer list so each person's
-        // public key is already known and checked on this device.
-        val candidates = trustedIssuerRegistry.getAllTrustedIssuers()
+        // People this phone already knows. Anyone else can be added by typing their ID.
+        val known = trustedIssuerRegistry.getAllTrustedIssuers()
             .map { it.issuerId.trim() }
             .filter { it.isNotBlank() && it != activeIssuer }
             .distinct()
             .sorted()
 
+        showSignerPicker(activeIssuer, known, emptySet())
+    }
+
+    private fun showSignerPicker(
+        activeIssuer: String,
+        candidates: List<String>,
+        selected: Set<String>
+    ) {
+        val checked = BooleanArray(candidates.size) { candidates[it] in selected }
+
+        val builder = AlertDialog.Builder(this).setTitle("Who must sign?")
+
         if (candidates.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("No co-signers available")
-                .setMessage(
-                    "There is nobody to choose yet. A co-signer must first be added to " +
-                        "your trusted issuers: ask them to export their registration, then " +
-                        "import it in the Issuer tab."
-                )
-                .setPositiveButton("OK", null)
-                .show()
-            return
-        }
-
-        val checked = BooleanArray(candidates.size)
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Who must sign?")
-            .setMultiChoiceItems(candidates.toTypedArray(), checked) { _, which, isChecked ->
+            builder.setMessage(
+                "Nobody is in your list yet.\n\n" +
+                    "Tap \"Add by ID\" and type the Issuer ID of each person who must sign. " +
+                    "They can see their ID at the top of their own Co-Sign screen, next to \"Signing as\"."
+            )
+        } else {
+            builder.setMultiChoiceItems(candidates.toTypedArray(), checked) { _, which, isChecked ->
                 checked[which] = isChecked
             }
+        }
+
+        val dialog = builder
             .setPositiveButton("Continue", null)
+            .setNeutralButton("Add by ID", null)
             .setNegativeButton("Cancel", null)
             .create()
 
-        // Set the click listener after show() so an empty selection keeps the dialog open.
+        // Click listeners are set after show() so an empty selection keeps the dialog open.
         dialog.setOnShowListener {
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
                 val chosen = candidates.filterIndexed { index, _ -> checked[index] }
                 if (chosen.isEmpty()) {
-                    Toast.makeText(this, "Select at least one co-signer", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Select or add at least one co-signer", Toast.LENGTH_SHORT).show()
                 } else {
                     dialog.dismiss()
                     setResult(
@@ -181,8 +197,66 @@ class CoSignActivity : AppCompatActivity() {
                     finish()
                 }
             }
+
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+                val current = candidates.filterIndexed { index, _ -> checked[index] }.toSet()
+                dialog.dismiss()
+                promptForSignerId(activeIssuer, candidates, current)
+            }
         }
 
+        dialog.show()
+    }
+
+    private fun promptForSignerId(
+        activeIssuer: String,
+        candidates: List<String>,
+        selected: Set<String>
+    ) {
+        val input = EditText(this).apply {
+            hint = "e.g. SHOP_ZANZIBAR_02"
+            setSingleLine()
+            setPadding(48, 32, 48, 32)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Add a co-signer")
+            .setMessage("Type their Issuer ID exactly as it appears on their phone. Capital letters matter.")
+            .setView(input)
+            .setPositiveButton("Add", null)
+            .setNegativeButton("Back", null)
+            .create()
+
+        dialog.setOnShowListener {
+            input.requestFocus()
+
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val id = input.text.toString().trim()
+                when {
+                    id.isEmpty() ->
+                        Toast.makeText(this, "Type an ID first", Toast.LENGTH_SHORT).show()
+                    id == activeIssuer ->
+                        Toast.makeText(this, "That's you. You sign first automatically.", Toast.LENGTH_SHORT).show()
+                    else -> {
+                        dialog.dismiss()
+                        val updated = if (id in candidates) candidates else candidates + id
+                        showSignerPicker(activeIssuer, updated, selected + id)
+                    }
+                }
+            }
+
+            dialog.getButton(DialogInterface.BUTTON_NEGATIVE).setOnClickListener {
+                dialog.dismiss()
+                showSignerPicker(activeIssuer, candidates, selected)
+            }
+        }
+
+        // Back button or tapping outside also returns to the list.
+        dialog.setOnCancelListener {
+            showSignerPicker(activeIssuer, candidates, selected)
+        }
+
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
         dialog.show()
     }
 
@@ -195,7 +269,7 @@ class CoSignActivity : AppCompatActivity() {
             setBusy(true)
             hideResult()
             try {
-                val result = manager.addMySignature(uri)
+                val result = manager.addMySignature(uri) { signer -> askToTrust(signer) }
                 lastResult = result
                 showSignedResult(result)
             } catch (e: Exception) {
@@ -211,6 +285,35 @@ class CoSignActivity : AppCompatActivity() {
             }
         }
     }
+
+    /** One simple question instead of exchanging registration packages. */
+    private suspend fun askToTrust(signer: UntrustedSigner): Boolean =
+        suspendCancellableCoroutine { continuation ->
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("Trust ${signer.issuerId}?")
+                .setMessage(
+                    "This document was signed by ${signer.issuerId}, who this phone has not seen before.\n\n" +
+                        "Fingerprint: ${signer.fingerprint}\n\n" +
+                        "Only continue if you expect this document from them. " +
+                        "To be extra sure, read the fingerprint to them on a call and check it matches."
+                )
+                .setPositiveButton("Trust and continue") { _, _ ->
+                    if (continuation.isActive) continuation.resume(true)
+                }
+                .setNegativeButton("Cancel") { _, _ ->
+                    if (continuation.isActive) continuation.resume(false)
+                }
+                .setOnCancelListener {
+                    if (continuation.isActive) continuation.resume(false)
+                }
+                .create()
+
+            continuation.invokeOnCancellation {
+                runOnUiThread { if (dialog.isShowing) dialog.dismiss() }
+            }
+
+            dialog.show()
+        }
 
     private fun showSignedResult(result: CoSignResult) {
         val required = result.manifest.requiredCoSigners
@@ -242,6 +345,7 @@ class CoSignActivity : AppCompatActivity() {
     // ---------------------------------------------------------
 
     private fun runStatusCheck(uri: Uri) {
+        lastCheckedUri = uri
         lifecycleScope.launch {
             setBusy(true)
             hideResult()
@@ -295,6 +399,48 @@ class CoSignActivity : AppCompatActivity() {
             body = body,
             showActions = false
         )
+
+        // Someone on the file is new to this phone: offer a one-tap way to trust them.
+        val untrustedId = status.untrustedIssuerId
+        val untrustedKey = status.untrustedPublicKeyBase64
+        if (untrustedId != null && untrustedKey != null) {
+            val signer = manager.describeUntrusted(untrustedId, untrustedKey)
+            statusUntrusted = signer
+            binding.btnTrustResult.text = "Trust ${signer.issuerId}"
+            binding.btnTrustResult.visibility = View.VISIBLE
+        }
+    }
+
+    private fun trustFromStatus() {
+        val signer = statusUntrusted ?: return
+
+        if (signer.conflictsWithTrustedKey) {
+            AlertDialog.Builder(this)
+                .setTitle("Different key for ${signer.issuerId}")
+                .setMessage(
+                    "This phone already trusts a different key for '${signer.issuerId}'. " +
+                        "The file may not really be from them, so it will not be trusted.\n\n" +
+                        "If they genuinely changed phones, remove their old entry in " +
+                        "Issuer tab > Manage Trusted Issuers first."
+                )
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+
+        lifecycleScope.launch {
+            if (askToTrust(signer)) {
+                if (manager.trustSigner(signer)) {
+                    lastCheckedUri?.let { runStatusCheck(it) }
+                } else {
+                    Toast.makeText(
+                        this@CoSignActivity,
+                        "Could not trust ${signer.issuerId}: their key is not valid.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
     }
 
     private fun rosterLine(entry: CoSignRosterEntry): String {
@@ -327,6 +473,8 @@ class CoSignActivity : AppCompatActivity() {
     private fun hideResult() {
         binding.cardResult.visibility = View.GONE
         binding.resultActions.visibility = View.GONE
+        binding.btnTrustResult.visibility = View.GONE
+        statusUntrusted = null
     }
 
     private fun setBusy(busy: Boolean) {
