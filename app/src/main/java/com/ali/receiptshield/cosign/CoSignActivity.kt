@@ -62,10 +62,11 @@ class CoSignActivity : AppCompatActivity() {
     private var lastResult: CoSignResult? = null
     private var lastCheckedUri: Uri? = null
     private var statusUntrusted: UntrustedSigner? = null
+    private var reviewPendingUri: Uri? = null
 
     private val pickFileToSign =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            uri?.let { runAddSignature(it) }
+            uri?.let { confirmSigning(it) }
         }
 
     private val pickFileToCheck =
@@ -127,12 +128,22 @@ class CoSignActivity : AppCompatActivity() {
             finish()
         }
 
+        binding.btnSaveResult.setOnClickListener { saveResult() }
+        binding.btnOpenResult.setOnClickListener { openResult() }
+
         binding.btnTrustResult.setOnClickListener { trustFromStatus() }
     }
 
     override fun onResume() {
         super.onResume()
         binding.tvActiveIssuer.text = "Signing as: ${repository.getIssuerId()}"
+
+        // Coming back from viewing the document: ask again whether to sign it.
+        val reviewed = reviewPendingUri
+        if (reviewed != null) {
+            reviewPendingUri = null
+            confirmSigning(reviewed)
+        }
     }
 
     // ---------------------------------------------------------
@@ -264,6 +275,39 @@ class CoSignActivity : AppCompatActivity() {
     // 2. ADD MY SIGNATURE
     // ---------------------------------------------------------
 
+    /** Tell the person exactly what signing does, and let them read the document first. */
+    private fun confirmSigning(uri: Uri) {
+        val signer = repository.getIssuerId().trim()
+
+        AlertDialog.Builder(this)
+            .setTitle("Sign this document?")
+            .setMessage(
+                "${fileHelper.getFileName(uri)}\n\n" +
+                    "ReceiptShield will first verify the file, then add your digital signature as $signer.\n\n" +
+                    "Your original file is not changed. You get a new signed copy that you can save or share."
+            )
+            .setPositiveButton("Sign") { _, _ -> runAddSignature(uri) }
+            .setNeutralButton("Open first") { _, _ -> openForReview(uri) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openForReview(uri: Uri) {
+        try {
+            val mime = contentResolver.getType(uri) ?: "*/*"
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            reviewPendingUri = uri
+            startActivity(Intent.createChooser(intent, "Open to review"))
+        } catch (_: Exception) {
+            reviewPendingUri = null
+            Toast.makeText(this, "No app found to open this file. You can still sign it.", Toast.LENGTH_LONG).show()
+            confirmSigning(uri)
+        }
+    }
+
     private fun runAddSignature(uri: Uri) {
         lifecycleScope.launch {
             setBusy(true)
@@ -321,23 +365,54 @@ class CoSignActivity : AppCompatActivity() {
 
         val body = buildString {
             append("Signed as: ${result.signedAs}\n")
-            append("Saved as: ${result.outputFile.name}\n\n")
+            append("New signed copy: ${result.outputFile.name}\n")
+            append("Your original file was not changed. Use Save file or Share file to keep or send this new copy.\n\n")
             when {
                 required.isNotEmpty() && missing.isEmpty() ->
                     append("All required co-signers have now signed. This document is complete.")
                 missing.isNotEmpty() ->
-                    append("Still waiting for: ${missing.joinToString(", ")}.\nSend this file to them next.")
+                    append("Still waiting for: ${missing.joinToString(", ")}.\nSend this new copy to them next.")
                 else ->
                     append("This document now has ${result.manifest.signatures.size} signatures.")
             }
-        }
+            append("\n\nSigners\n")
+            manager.buildRoster(result.manifest).forEach { entry ->
+                append(rosterLine(entry)).append('\n')
+            }
+        }.trimEnd()
 
         showResult(
-            title = if (missing.isEmpty()) "Signature added" else "Signature added — others still to sign",
+            title = if (missing.isEmpty()) "Signed — new copy created" else "Signed — others still to sign",
             color = if (missing.isEmpty()) GREEN else ORANGE,
             body = body,
             showActions = true
         )
+    }
+
+    private fun saveResult() {
+        val result = lastResult ?: return
+        lifecycleScope.launch {
+            try {
+                val location = fileHelper.saveToDevice(result.outputFile, result.mimeType)
+                Toast.makeText(this@CoSignActivity, "Saved to $location", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this@CoSignActivity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun openResult() {
+        val result = lastResult ?: return
+        try {
+            startActivity(
+                Intent.createChooser(
+                    fileHelper.buildOpenIntent(result.outputFile, result.mimeType),
+                    "Open file"
+                )
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, "No app found to open this file type", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // ---------------------------------------------------------
