@@ -21,11 +21,18 @@ class StampRepository(context: Context) {
 
     private val prefs = context.getSharedPreferences("receiptshield_prefs", Context.MODE_PRIVATE)
 
-    fun getIssuerId(): String =
-        prefs.getString("issuer_id", "SHOP_ZANZIBAR_01") ?: "SHOP_ZANZIBAR_01"
+    /** True once this person has chosen their own Issuer ID. There is no shared default. */
+    fun hasIssuerId(): Boolean =
+        !prefs.getString("issuer_id", null).isNullOrBlank()
 
+    /** The person's own Issuer ID, or an empty string if they have not registered yet. */
+    fun getIssuerId(): String =
+        prefs.getString("issuer_id", "") ?: ""
+
+    /** Saves the Issuer ID. A blank value is ignored and the current ID is kept. */
     fun saveIssuerId(issuerId: String): String {
-        val clean = issuerId.trim().ifEmpty { "SHOP_ZANZIBAR_01" }
+        val clean = issuerId.trim()
+        if (clean.isEmpty()) return getIssuerId()
         prefs.edit().putString("issuer_id", clean).apply()
         return clean
     }
