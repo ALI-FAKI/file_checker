@@ -2,10 +2,12 @@ package com.ali.receiptshield.cosign
 
 import android.content.Context
 import android.net.Uri
+import android.util.Base64
 import com.ali.receiptshield.crypto.DocumentFormatV4
 import com.ali.receiptshield.crypto.IntegrityManifestV4
 import com.ali.receiptshield.crypto.ReceiptSecurityManager
 import com.ali.receiptshield.crypto.RsV4IntegrityManager
+import com.ali.receiptshield.crypto.TrustedIssuerRegistry
 import com.ali.receiptshield.crypto.VerificationStatus
 import com.ali.receiptshield.data.StampRepository
 import com.ali.receiptshield.files.StampFileHelper
@@ -13,6 +15,7 @@ import com.ali.receiptshield.verification.VerificationHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 
 /** Why a person appears in the signer list. */
 enum class CoSignRole {
@@ -38,7 +41,9 @@ data class CoSignStatus(
     val verificationMessage: String,
     val verificationColor: Int,
     val manifest: IntegrityManifestV4?,
-    val roster: List<CoSignRosterEntry>
+    val roster: List<CoSignRosterEntry>,
+    val untrustedIssuerId: String? = null,
+    val untrustedPublicKeyBase64: String? = null
 ) {
     /** The signer list is only meaningful when the document itself is authentic. */
     val rosterIsTrustworthy: Boolean
@@ -62,6 +67,16 @@ data class CoSignResult(
     val stillMissing: List<String>
 )
 
+/** Someone whose signature is valid but whose key this phone has not trusted yet. */
+data class UntrustedSigner(
+    val issuerId: String,
+    val publicKeyBase64: String,
+    /** Short, readable start of the key fingerprint, e.g. 9F3A-12BC-77D0-45E1. */
+    val fingerprint: String,
+    /** True when this ID is already trusted with a DIFFERENT key (possible impersonation). */
+    val conflictsWithTrustedKey: Boolean
+)
+
 /**
  * All co-signing logic lives here, separate from the single-file stamp flow.
  * Failures are thrown as IllegalStateException with a message that is safe
@@ -72,6 +87,7 @@ class CoSignManager(
     private val securityManager: ReceiptSecurityManager,
     private val integrityManager: RsV4IntegrityManager,
     private val verificationHelper: VerificationHelper,
+    private val trustedIssuerRegistry: TrustedIssuerRegistry,
     private val repository: StampRepository,
     private val fileHelper: StampFileHelper
 ) {
@@ -103,7 +119,9 @@ class CoSignManager(
             verificationMessage = outcome.message,
             verificationColor = outcome.color,
             manifest = manifest,
-            roster = if (manifest != null) buildRoster(manifest) else emptyList()
+            roster = if (manifest != null) buildRoster(manifest) else emptyList(),
+            untrustedIssuerId = outcome.untrustedIssuerId,
+            untrustedPublicKeyBase64 = outcome.untrustedPublicKeyBase64
         )
     }
 
@@ -158,7 +176,14 @@ class CoSignManager(
     // ADD MY SIGNATURE
     // ---------------------------------------------------------
 
-    suspend fun addMySignature(uri: Uri): CoSignResult {
+    /**
+     * @param confirmTrust called when someone on the document is not trusted on this
+     * phone yet. Return true to trust them and carry on, false to stop.
+     */
+    suspend fun addMySignature(
+        uri: Uri,
+        confirmTrust: suspend (UntrustedSigner) -> Boolean
+    ): CoSignResult {
         val fileName = fileHelper.getFileName(uri)
 
         // Verify the whole document before touching it. This checks the original
@@ -166,7 +191,39 @@ class CoSignManager(
         // status of the originator and any signers already present.
         // A document that is authentic but still waiting for signatures
         // (PENDING_COSIGNATURES) is exactly what a co-signer needs to open.
-        val preflight = verificationHelper.verifyStampedFile(uri, fileName)
+        var preflight = verificationHelper.verifyStampedFile(uri, fileName)
+
+        // Someone on the document may not be trusted on this phone yet. Instead of
+        // sending the user to another screen, ask right here, once per person.
+        var rounds = 0
+        while (preflight.status == VerificationStatus.SIGNATURE_VALID_ISSUER_UNTRUSTED && rounds < 10) {
+            val issuerId = preflight.untrustedIssuerId
+            val publicKey = preflight.untrustedPublicKeyBase64
+            if (issuerId == null || publicKey == null) break
+
+            val signer = describeUntrusted(issuerId, publicKey)
+
+            if (signer.conflictsWithTrustedKey) {
+                throw IllegalStateException(
+                    "This document says it was signed by '${signer.issuerId}', but this phone already " +
+                        "trusts a different key for that ID.\n\n" +
+                        "The file may not really be from them, so signing was stopped. If they genuinely " +
+                        "changed phones, remove their old entry in Issuer tab > Manage Trusted Issuers first."
+                )
+            }
+
+            if (!confirmTrust(signer)) {
+                throw IllegalStateException("Signing cancelled. You chose not to trust '${signer.issuerId}'.")
+            }
+
+            if (!trustedIssuerRegistry.registerIssuer(signer.issuerId, signer.publicKeyBase64)) {
+                throw IllegalStateException("Could not trust '${signer.issuerId}': their key is not valid.")
+            }
+
+            preflight = verificationHelper.verifyStampedFile(uri, fileName)
+            rounds++
+        }
+
         val canProceed = preflight.isVerified ||
             preflight.status == VerificationStatus.PENDING_COSIGNATURES
         if (!canProceed) {
@@ -268,6 +325,53 @@ class CoSignManager(
             signedAs = activeIssuer,
             stillMissing = newManifest.missingRequiredCoSigners()
         )
+    }
+
+    // ---------------------------------------------------------
+    // TRUSTING SOMEONE FROM A DOCUMENT
+    // ---------------------------------------------------------
+
+    /** Describes a signer found on a document so the user can decide whether to trust them. */
+    fun describeUntrusted(issuerId: String, publicKeyBase64: String): UntrustedSigner {
+        val cleanId = issuerId.trim()
+        val normalizedKey = normalizeKey(publicKeyBase64)
+
+        val conflicts = normalizedKey != null && trustedIssuerRegistry.getAllTrustedIssuers().any {
+            it.issuerId == cleanId && it.publicKey != normalizedKey
+        }
+
+        return UntrustedSigner(
+            issuerId = cleanId,
+            publicKeyBase64 = publicKeyBase64,
+            fingerprint = shortFingerprint(publicKeyBase64),
+            conflictsWithTrustedKey = conflicts
+        )
+    }
+
+    /** Trusts this signer on this phone. */
+    fun trustSigner(signer: UntrustedSigner): Boolean {
+        if (signer.conflictsWithTrustedKey) return false
+        return trustedIssuerRegistry.registerIssuer(signer.issuerId, signer.publicKeyBase64)
+    }
+
+    private fun normalizeKey(publicKeyBase64: String): String? {
+        return try {
+            Base64.encodeToString(Base64.decode(publicKeyBase64, Base64.DEFAULT), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun shortFingerprint(publicKeyBase64: String): String {
+        return try {
+            val keyBytes = Base64.decode(publicKeyBase64, Base64.DEFAULT)
+            val hex = MessageDigest.getInstance("SHA-256")
+                .digest(keyBytes)
+                .joinToString("") { "%02X".format(it) }
+            hex.take(16).chunked(4).joinToString("-")
+        } catch (_: Exception) {
+            "unavailable"
+        }
     }
 
     // ---------------------------------------------------------
