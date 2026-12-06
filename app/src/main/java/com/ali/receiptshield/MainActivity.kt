@@ -352,27 +352,27 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            // A co-signed document must carry a QR code: signature-only stamps have
-            // no cryptographic proof, so they cannot hold a co-signer requirement.
             val coSignRequested = requiredCoSigners.isNotEmpty()
-            val labels = if (coSignRequested) {
-                arrayOf("QR Code Only", "QR Code + Signature")
-            } else {
-                arrayOf("QR Code Only", "Signature Only", "QR Code + Signature")
-            }
 
             AlertDialog.Builder(this)
                 .setTitle(if (coSignRequested) "Co-signed document: choose method" else "Choose stamping method")
-                .setItems(labels) { _, selected ->
-                    val mode = if (coSignRequested) {
-                        if (selected == 0) StampMode.QR_ONLY else StampMode.QR_AND_SIGNATURE
-                    } else {
-                        when (selected) {
-                            0 -> StampMode.QR_ONLY
-                            1 -> StampMode.SIGNATURE_ONLY
-                            else -> StampMode.QR_AND_SIGNATURE
-                        }
+                .setItems(arrayOf("QR Code Only", "Signature Only", "QR Code + Signature")) { _, selected ->
+                    val mode = when (selected) {
+                        0 -> StampMode.QR_ONLY
+                        1 -> StampMode.SIGNATURE_ONLY
+                        else -> StampMode.QR_AND_SIGNATURE
                     }
+
+                    // Word files need a QR code to carry the signed record.
+                    if (mode == StampMode.SIGNATURE_ONLY && extension == "docx") {
+                        Toast.makeText(
+                            this,
+                            "Signature Only is not available for Word files yet. Choose a QR option.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@setItems
+                    }
+
                     beginStampWorkflow(uri, extension, mode, requiredCoSigners)
                 }
                 .setNegativeButton("Cancel", null)
@@ -587,7 +587,8 @@ class MainActivity : AppCompatActivity() {
         binding.sectionHistory.visibility = if (section == "history") View.VISIBLE else View.GONE
         binding.sectionSettings.visibility = if (section == "settings") View.VISIBLE else View.GONE
         binding.scrollContent.scrollTo(0, 0)
-    }    private fun setupActions() {
+    }
+        private fun setupActions() {
         binding.btnCreateStamp.setOnClickListener { pickFileForStamp.launch("*/*") }
         binding.btnVerifyDoc.setOnClickListener { pickFileToVerify.launch("*/*") }
 
@@ -727,9 +728,6 @@ class MainActivity : AppCompatActivity() {
                     .map { it.trim() }
                     .filter { it.isNotBlank() && it != issuer.trim() }
                     .distinct()
-                if (coSigners.isNotEmpty() && !mode.includesQr) {
-                    throw Exception("A co-signed document needs a QR code. Choose QR Code Only or QR Code + Signature.")
-                }
 
                 decodedBitmap = withContext(Dispatchers.Default) {
                     BitmapFactory.decodeByteArray(originalBytes, 0, originalBytes.size)
