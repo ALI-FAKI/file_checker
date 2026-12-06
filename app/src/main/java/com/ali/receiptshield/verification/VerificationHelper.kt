@@ -127,6 +127,18 @@ class VerificationHelper(
             }
 
             if (manifest.stampMode == StampModeV4.SIGNATURE_ONLY) {
+                // Documents stamped by this version carry real manifest signatures,
+                // so they can be fully verified even without a QR code.
+                if (manifest.signatures.isNotEmpty()) {
+                    return@withContext verifySignatureOnly(
+                        fileName = fileName,
+                        format = format,
+                        fileBytes = fileBytes,
+                        cleanImageBytes = cleanImageBytesForCheck,
+                        manifest = manifest
+                    )
+                }
+
                 val issueDate = formatDate(manifest.createdAtMillis)
                 return@withContext outcome(
                     status = VerificationStatus.SIGNATURE_ONLY_NO_CRYPTO_PROOF,
@@ -481,6 +493,119 @@ class VerificationHelper(
                 isVerified = false
             )
         }
+    }
+
+    /**
+     * Verifies a document stamped in Signature Only mode. There is no QR code, so
+     * trust rests on the signed manifest itself: the issuer's signature must be
+     * present and valid, the document must match the digest recorded in the
+     * manifest, and every signer must be trusted on this device.
+     */
+    private fun verifySignatureOnly(
+        fileName: String,
+        format: DocumentFormatV4,
+        fileBytes: ByteArray,
+        cleanImageBytes: ByteArray?,
+        manifest: IntegrityManifestV4
+    ): VerificationOutcome {
+        val red = Color.rgb(198, 40, 40)
+        val orange = Color.rgb(245, 124, 0)
+        val issueDate = formatDate(manifest.createdAtMillis)
+
+        // 1. The issuer must have signed their own manifest.
+        val issuerSigned = manifest.signatures.any {
+            it.issuerId.trim() == manifest.issuerId.trim()
+        }
+        if (!issuerSigned) {
+            return outcome(
+                status = VerificationStatus.INVALID_DIGITAL_SIGNATURE,
+                title = "INVALID DIGITAL SIGNATURE",
+                message = "The issuer's signature is missing from this document.\n\nFile: $fileName\n\nRESULT: VERIFICATION FAILED.",
+                color = red,
+                isVerified = false
+            )
+        }
+
+        // 2. Every signature must be cryptographically valid.
+        if (!securityManager.verifyFinalManifestSignatureV4(manifest, "")) {
+            return outcome(
+                status = VerificationStatus.INVALID_DIGITAL_SIGNATURE,
+                title = "INVALID DIGITAL SIGNATURE",
+                message = "A signature on this document failed cryptographic verification, or the signed record was changed.\n\nFile: $fileName\nReceipt ID: ${manifest.receiptId}\n\nRESULT: VERIFICATION FAILED.",
+                color = red,
+                isVerified = false
+            )
+        }
+
+        // 3. The document itself must match what was signed.
+        val documentIntact = when (format) {
+            DocumentFormatV4.PDF -> integrityManager.verifyPdfIntegrity(fileBytes, manifest)
+            DocumentFormatV4.DOCX -> integrityManager.verifyDocxIntegrity(fileBytes, manifest)
+            DocumentFormatV4.PNG,
+            DocumentFormatV4.JPG,
+            DocumentFormatV4.JPEG,
+            DocumentFormatV4.WEBP,
+            DocumentFormatV4.BMP ->
+                cleanImageBytes != null && integrityManager.verifyImageIntegrity(cleanImageBytes, manifest)
+            else -> false
+        }
+
+        if (!documentIntact) {
+            return outcome(
+                status = VerificationStatus.DOCUMENT_TAMPERED,
+                title = "DOCUMENT TAMPERED",
+                message = "The document content appears to have been modified after it was signed.\n\nFile: $fileName\nReceipt ID: ${manifest.receiptId}\nIssuer ID: ${manifest.issuerId}\n\nRESULT: TAMPERING DETECTED.",
+                color = red,
+                isVerified = false
+            )
+        }
+
+        // 4. Every signer must be trusted on this device.
+        val untrusted = manifest.signatures.firstOrNull { signature ->
+            !trustedIssuerRegistry.isTrustedIssuer(
+                issuerId = signature.issuerId,
+                publicKeyBase64 = signature.publicKeyBase64
+            )
+        }
+        if (untrusted != null) {
+            return outcome(
+                status = VerificationStatus.SIGNATURE_VALID_ISSUER_UNTRUSTED,
+                title = "SIGNATURE VALID — SIGNER NOT TRUSTED",
+                message = "The signature is valid, but this device does not have a trusted registration for this signer.\n\nFile: $fileName\nReceipt ID: ${manifest.receiptId}\nSigner ID: ${untrusted.issuerId}\n\nRESULT: SIGNATURE VALID — SIGNER IDENTITY NOT TRUSTED.",
+                color = orange,
+                isVerified = false,
+                untrustedIssuerId = untrusted.issuerId,
+                untrustedPublicKeyBase64 = untrusted.publicKeyBase64
+            )
+        }
+
+        // 5. Required co-signers.
+        val missing = manifest.missingRequiredCoSigners()
+        if (missing.isNotEmpty()) {
+            val requiredCount = manifest.requiredCoSigners.size
+            val signedCount = requiredCount - missing.size
+            return outcome(
+                status = VerificationStatus.PENDING_COSIGNATURES,
+                title = "AUTHENTIC — CO-SIGNATURES PENDING",
+                message = "This document is authentic and has not been tampered with, but it is not complete yet.\n\nFile: $fileName\nReceipt ID: ${manifest.receiptId}\nStarted by: ${manifest.issuerId}\nRecorded issue date: $issueDate\n\nRequired co-signers signed: $signedCount of $requiredCount\nStill waiting for: ${missing.joinToString(", ")}\n\nRESULT: INCOMPLETE — AWAITING CO-SIGNATURES.",
+                color = orange,
+                isVerified = false
+            )
+        }
+
+        val coSignSummary = if (manifest.requiredCoSigners.isNotEmpty()) {
+            "${manifest.signatures.size} VALID AND TRUSTED (all ${manifest.requiredCoSigners.size} required co-signers have signed)"
+        } else {
+            "${manifest.signatures.size} VALID AND TRUSTED"
+        }
+
+        return outcome(
+            status = VerificationStatus.VERIFIED,
+            title = "VERIFIED — TRUSTED SIGNER & INTEGRITY CONFIRMED",
+            message = "Signature Only verification succeeded (no QR code on this document).\n\nFile: $fileName\nReceipt ID: ${manifest.receiptId}\nIssuer ID: ${manifest.issuerId}\nRecorded issue date: $issueDate\n\nChecks passed:\n- Issuer signature: VALID\n- Signers trusted on this device: CONFIRMED\n- Format integrity (${format.name}): INTACT\n- Manifest signatures: $coSignSummary\n\nRESULT: VERIFIED.",
+            color = Color.rgb(46, 125, 50),
+            isVerified = true
+        )
     }
 
     private fun isIssuerTrusted(
