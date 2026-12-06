@@ -97,7 +97,12 @@ data class ManifestSignatureV4(
     val issuerId: String,
     val publicKeyBase64: String,
     val signatureBase64: String,
-    val signedAtMillis: Long
+    val signedAtMillis: Long,
+
+    // Set only when this signer drew a visible signature on the document.
+    // It is the digest of the document exactly as this signer left it, and it is
+    // covered by their signature. Empty for digital-only signatures.
+    val documentDigestSha256: String = ""
 )
 
 data class IntegrityManifestV4(
@@ -127,6 +132,15 @@ data class IntegrityManifestV4(
     // can still be verified after upgrading the app.
     val finalManifestSignatureBase64: String = ""
 ) {
+
+    /**
+     * The digest the document must match right now: the one recorded by the most
+     * recent signer who added a visible mark, or the original stamped digest.
+     */
+    fun currentDocumentDigest(originalArtifactDigest: String): String =
+        signatures.lastOrNull { it.documentDigestSha256.isNotBlank() }
+            ?.documentDigestSha256
+            ?: originalArtifactDigest
 
     /**
      * Required co-signers that have not signed yet.
@@ -227,6 +241,9 @@ data class IntegrityManifestV4(
                         put("publicKeyBase64", sig.publicKeyBase64)
                         put("signatureBase64", sig.signatureBase64)
                         put("signedAtMillis", sig.signedAtMillis)
+                        if (sig.documentDigestSha256.isNotBlank()) {
+                            put("documentDigestSha256", sig.documentDigestSha256)
+                        }
                     })
                 }
                 put("signatures", signaturesArray)
@@ -308,7 +325,8 @@ data class IntegrityManifestV4(
                                 issuerId = sig.getString("issuerId"),
                                 publicKeyBase64 = sig.getString("publicKeyBase64"),
                                 signatureBase64 = sig.getString("signatureBase64"),
-                                signedAtMillis = sig.getLong("signedAtMillis")
+                                signedAtMillis = sig.getLong("signedAtMillis"),
+                                documentDigestSha256 = sig.optString("documentDigestSha256", "")
                             )
                         )
                     }
