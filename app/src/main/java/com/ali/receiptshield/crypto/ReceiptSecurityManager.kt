@@ -103,10 +103,29 @@ class ReceiptSecurityManager(
         )
     }
 
+    /**
+     * Adds a co-signature that also records the document exactly as the signer
+     * left it after drawing a visible signature on it. The digest is covered by
+     * the signature, so it cannot be changed afterwards.
+     */
+    fun signFinalManifestV4(
+        manifest: IntegrityManifestV4,
+        signerIssuerId: String,
+        documentDigestSha256: String
+    ): IntegrityManifestV4 {
+        return signFinalManifestV4Internal(
+            manifest = manifest,
+            signerIssuerId = signerIssuerId,
+            useIssuerSpecificKey = true,
+            documentDigestSha256 = documentDigestSha256
+        )
+    }
+
     private fun signFinalManifestV4Internal(
         manifest: IntegrityManifestV4,
         signerIssuerId: String,
-        useIssuerSpecificKey: Boolean
+        useIssuerSpecificKey: Boolean,
+        documentDigestSha256: String = ""
     ): IntegrityManifestV4 {
 
         require(manifest.version == RECEIPT_VERSION_V4) {
@@ -148,11 +167,19 @@ class ReceiptSecurityManager(
             }
         }
 
+        val cleanDigest = documentDigestSha256.trim().lowercase()
+        require(cleanDigest.isEmpty() || SHA256_REGEX.matches(cleanDigest)) {
+            "Document digest is invalid."
+        }
+
         return try {
             // The canonical signing bytes exclude the signatures array and
             // the legacy single-signature field. Thus, adding this signature
             // does not invalidate prior signers.
-            val signingBytes = manifest.toFinalManifestSigningBytes()
+            val signingBytes = withDocumentDigest(
+                manifest.toFinalManifestSigningBytes(),
+                cleanDigest
+            )
 
             val signature = if (useIssuerSpecificKey) {
                 keyManager.sign(signingBytes, cleanSignerIssuerId)
@@ -178,7 +205,8 @@ class ReceiptSecurityManager(
                 issuerId = cleanSignerIssuerId,
                 publicKeyBase64 = publicKey,
                 signatureBase64 = signature,
-                signedAtMillis = System.currentTimeMillis()
+                signedAtMillis = System.currentTimeMillis(),
+                documentDigestSha256 = cleanDigest
             )
 
             manifest.copy(
@@ -194,6 +222,17 @@ class ReceiptSecurityManager(
                 e
             )
         }
+    }
+
+    /**
+     * A signer who drew a visible signature also signs the digest of the document
+     * as they left it. Signers without one sign exactly the same bytes as before,
+     * so existing documents keep verifying unchanged.
+     */
+    private fun withDocumentDigest(base: ByteArray, documentDigestSha256: String): ByteArray {
+        val digest = documentDigestSha256.trim().lowercase()
+        if (digest.isEmpty()) return base
+        return base + "\nRS_DOC_DIGEST:$digest".toByteArray(Charsets.UTF_8)
     }
 
     /**
@@ -269,7 +308,7 @@ class ReceiptSecurityManager(
 
                 val isValid = try {
                     keyManager.verify(
-                        data = signingBytes,
+                        data = withDocumentDigest(signingBytes, sig.documentDigestSha256),
                         signatureBase64 = sig.signatureBase64,
                         publicKeyBase64 = sig.publicKeyBase64
                     )
