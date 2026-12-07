@@ -20,9 +20,14 @@ import com.ali.receiptshield.data.StampRepository
 import com.ali.receiptshield.databinding.ActivityCosignBinding
 import com.ali.receiptshield.files.DocumentStampHelper
 import com.ali.receiptshield.files.StampFileHelper
+import com.ali.receiptshield.signature.DocumentSignature
+import com.ali.receiptshield.signature.SignatureEditorActivity
+import com.ali.receiptshield.signature.SignaturePlacement
+import com.ali.receiptshield.signature.SignaturePlacementEditorActivity
 import com.ali.receiptshield.verification.VerificationHelper
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,6 +68,8 @@ class CoSignActivity : AppCompatActivity() {
     private var lastCheckedUri: Uri? = null
     private var statusUntrusted: UntrustedSigner? = null
     private var reviewPendingUri: Uri? = null
+    private var pendingSignUri: Uri? = null
+    private var pendingSignatureFile: File? = null
 
     private val pickFileToSign =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -72,6 +79,53 @@ class CoSignActivity : AppCompatActivity() {
     private val pickFileToCheck =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             uri?.let { runStatusCheck(it) }
+        }
+
+    // Step 1 of drawing: the person draws their signature.
+    private val signatureEditorLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val uri = pendingSignUri
+            if (result.resultCode != RESULT_OK || uri == null) {
+                clearPendingSign()
+                Toast.makeText(this, "Signing cancelled", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+
+            val path = result.data?.getStringExtra(SignatureEditorActivity.EXTRA_SIGNATURE_PATH)
+            val file = if (path.isNullOrBlank()) null else File(path)
+
+            if (file == null || !file.exists() || file.length() == 0L) {
+                clearPendingSign()
+                Toast.makeText(this, "Your signature was not created", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+
+            pendingSignatureFile = file
+            launchPlacementEditor(uri, file)
+        }
+
+    // Step 2 of drawing: the person places the signature on the real page.
+    private val placementEditorLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val uri = pendingSignUri
+            val file = pendingSignatureFile
+            val data = result.data
+
+            if (result.resultCode != RESULT_OK || uri == null || file == null || data == null) {
+                clearPendingSign()
+                Toast.makeText(this, "Signing cancelled", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+
+            val placement = SignaturePlacement(
+                pageIndex = data.getIntExtra(SignaturePlacementEditorActivity.EXTRA_PAGE_INDEX, 0),
+                x = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_X, 0.12f),
+                y = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_Y, 0.78f),
+                width = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_WIDTH, 0.32f)
+            ).normalized()
+
+            clearPendingSign()
+            runAddSignature(uri, DocumentSignature(signatureFile = file, placement = placement))
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -278,18 +332,55 @@ class CoSignActivity : AppCompatActivity() {
     /** Tell the person exactly what signing does, and let them read the document first. */
     private fun confirmSigning(uri: Uri) {
         val signer = repository.getIssuerId().trim()
+        val name = fileHelper.getFileName(uri)
+        val isWord = name.lowercase(Locale.ROOT).endsWith(".docx")
 
-        AlertDialog.Builder(this)
-            .setTitle("Sign this document?")
-            .setMessage(
-                "${fileHelper.getFileName(uri)}\n\n" +
-                    "ReceiptShield will first verify the file, then add your digital signature as $signer.\n\n" +
-                    "Your original file is not changed. You get a new signed copy that you can save or share."
-            )
-            .setPositiveButton("Sign") { _, _ -> runAddSignature(uri) }
+        val builder = AlertDialog.Builder(this).setTitle("Sign this document?")
+
+        if (isWord) {
+            builder
+                .setMessage(
+                    "$name\n\n" +
+                        "ReceiptShield will first verify the file, then add your digital signature as $signer. " +
+                        "Word files cannot show a drawn signature yet.\n\n" +
+                        "Your original file is not changed. You get a new signed copy."
+                )
+                .setPositiveButton("Sign") { _, _ -> runAddSignature(uri, null) }
+        } else {
+            builder
+                .setMessage(
+                    "$name\n\n" +
+                        "Draw signature: you draw your signature, place it on the page, and ReceiptShield " +
+                        "verifies the file and signs it as $signer.\n\n" +
+                        "Digital only: nothing is drawn on the page. Your signature is recorded inside the file.\n\n" +
+                        "Your original file is not changed. You get a new signed copy."
+                )
+                .setPositiveButton("Draw signature") { _, _ -> startDrawFlow(uri) }
+                .setNegativeButton("Digital only") { _, _ -> runAddSignature(uri, null) }
+        }
+
+        builder
             .setNeutralButton("Open first") { _, _ -> openForReview(uri) }
-            .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun startDrawFlow(uri: Uri) {
+        pendingSignUri = uri
+        pendingSignatureFile = null
+        signatureEditorLauncher.launch(Intent(this, SignatureEditorActivity::class.java))
+    }
+
+    private fun launchPlacementEditor(documentUri: Uri, signatureFile: File) {
+        val intent = Intent(this, SignaturePlacementEditorActivity::class.java).apply {
+            putExtra(SignaturePlacementEditorActivity.EXTRA_DOCUMENT_URI, documentUri)
+            putExtra(SignaturePlacementEditorActivity.EXTRA_SIGNATURE_PATH, signatureFile.absolutePath)
+        }
+        placementEditorLauncher.launch(intent)
+    }
+
+    private fun clearPendingSign() {
+        pendingSignUri = null
+        pendingSignatureFile = null
     }
 
     private fun openForReview(uri: Uri) {
@@ -308,14 +399,14 @@ class CoSignActivity : AppCompatActivity() {
         }
     }
 
-    private fun runAddSignature(uri: Uri) {
+    private fun runAddSignature(uri: Uri, visual: DocumentSignature?) {
         lifecycleScope.launch {
             setBusy(true)
             hideResult()
             try {
-                val result = manager.addMySignature(uri) { signer -> askToTrust(signer) }
+                val result = manager.addMySignature(uri, visual) { signer -> askToTrust(signer) }
                 lastResult = result
-                showSignedResult(result)
+                showSignedResult(result, visual != null)
             } catch (e: Exception) {
                 lastResult = null
                 showResult(
@@ -359,12 +450,16 @@ class CoSignActivity : AppCompatActivity() {
             dialog.show()
         }
 
-    private fun showSignedResult(result: CoSignResult) {
+    private fun showSignedResult(result: CoSignResult, drawn: Boolean) {
         val required = result.manifest.requiredCoSigners
         val missing = result.stillMissing
 
         val body = buildString {
             append("Signed as: ${result.signedAs}\n")
+            append(
+                if (drawn) "Your drawn signature was placed on the page and your digital signature was recorded.\n"
+                else "Digital signature recorded. Nothing was drawn on the page.\n"
+            )
             append("New signed copy: ${result.outputFile.name}\n")
             append("Your original file was not changed. Use Save file or Share file to keep or send this new copy.\n\n")
             when {
