@@ -297,7 +297,11 @@ class RsV4IntegrityManager(
             if (expectedArtifact == null) return false
 
             val renderedDigest = computePdfRenderedPagesDigest(pdfBytes)
-            expectedArtifact.digestSha256.equals(renderedDigest, ignoreCase = true)
+
+            // After a co-signer draws on the page, the document is expected to match
+            // the digest that signer recorded, not the original stamped one.
+            manifest.currentDocumentDigest(expectedArtifact.digestSha256)
+                .equals(renderedDigest, ignoreCase = true)
         } catch (t: Throwable) {
             Log.w(TAG, "PDF integrity threw: ${t.message}")
             false
@@ -401,13 +405,14 @@ class RsV4IntegrityManager(
         }
 
         if (expectedStampedArtifact == null) return false
-        if (!expectedStampedArtifact.digestSha256.matches(Regex("^[0-9a-fA-F]{64}$"))) return false
+        val expectedDigest = manifest.currentDocumentDigest(expectedStampedArtifact.digestSha256)
+        if (!expectedDigest.matches(Regex("^[0-9a-fA-F]{64}$"))) return false
 
         val bitmap = BitmapFactory.decodeByteArray(cleanImageBytes, 0, cleanImageBytes.size) ?: return false
         return try {
             if (bitmap.width <= 0 || bitmap.height <= 0) return false
             val actualDigest = sha256(cleanImageBytes)
-            actualDigest.equals(expectedStampedArtifact.digestSha256, ignoreCase = true)
+            actualDigest.equals(expectedDigest, ignoreCase = true)
         } finally {
             bitmap.recycle()
         }
