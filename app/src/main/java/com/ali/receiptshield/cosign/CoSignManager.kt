@@ -10,6 +10,7 @@ import com.ali.receiptshield.crypto.RsV4IntegrityManager
 import com.ali.receiptshield.crypto.TrustedIssuerRegistry
 import com.ali.receiptshield.crypto.VerificationStatus
 import com.ali.receiptshield.data.StampRepository
+import com.ali.receiptshield.signature.DocumentSignature
 import com.ali.receiptshield.files.StampFileHelper
 import com.ali.receiptshield.verification.VerificationHelper
 import kotlinx.coroutines.Dispatchers
@@ -177,11 +178,14 @@ class CoSignManager(
     // ---------------------------------------------------------
 
     /**
+     * @param visualSignature when set, the person's drawn signature is placed on the
+     * document (PDF and images). When null, only the digital signature is added.
      * @param confirmTrust called when someone on the document is not trusted on this
      * phone yet. Return true to trust them and carry on, false to stop.
      */
     suspend fun addMySignature(
         uri: Uri,
+        visualSignature: DocumentSignature?,
         confirmTrust: suspend (UntrustedSigner) -> Boolean
     ): CoSignResult {
         val fileName = fileHelper.getFileName(uri)
@@ -269,19 +273,69 @@ class CoSignManager(
             throw IllegalStateException("Issuer '$activeIssuer' has already signed this document.")
         }
 
+        // Optional: draw the person's signature on the document. The result is
+        // measured here so their digital signature can cover exactly what they left.
+        var drawnBytes: ByteArray? = null
+        var documentDigest = ""
+
+        if (visualSignature != null) {
+            if (!visualSignature.isReadyForProcessing()) {
+                throw IllegalStateException("Your drawn signature is missing. Please try again.")
+            }
+
+            when (document.format) {
+                DocumentFormatV4.PDF -> {
+                    val drawn = withContext(Dispatchers.Default) {
+                        SignatureOverlay.drawOnPdf(
+                            SignatureOverlay.stripPdfManifest(document.bytes),
+                            visualSignature
+                        )
+                    }
+                    documentDigest = withContext(Dispatchers.Default) {
+                        integrityManager.computePdfRenderedPagesDigest(drawn)
+                    }
+                    drawnBytes = drawn
+                }
+
+                DocumentFormatV4.PNG,
+                DocumentFormatV4.JPG,
+                DocumentFormatV4.JPEG,
+                DocumentFormatV4.WEBP,
+                DocumentFormatV4.BMP -> {
+                    val extracted = integrityManager.extractManifestAndCleanImageBytes(document.bytes)
+                        ?: throw IllegalStateException("The document image could not be read.")
+                    val drawn = withContext(Dispatchers.Default) {
+                        SignatureOverlay.drawOnImage(extracted.first, visualSignature)
+                    }
+                    documentDigest = integrityManager.sha256(drawn)
+                    drawnBytes = drawn
+                }
+
+                else -> throw IllegalStateException(
+                    "Drawn signatures are not available for Word files yet. Use a digital signature only."
+                )
+            }
+        }
+
         // The original manifest issuerId is never changed. The active issuer
         // is recorded only on the new signature.
         val newManifest = withContext(Dispatchers.Default) {
             securityManager.signFinalManifestV4(
                 manifest = manifest,
-                signerIssuerId = activeIssuer
+                signerIssuerId = activeIssuer,
+                documentDigestSha256 = documentDigest
             )
         }
 
         val updatedBytes = withContext(Dispatchers.IO) {
+            val drawn = drawnBytes
             when (document.format) {
                 DocumentFormatV4.PDF ->
-                    integrityManager.updateManifestInPdfBytes(document.bytes, newManifest)
+                    if (drawn != null) {
+                        integrityManager.embedManifestInPdfBytes(drawn, newManifest)
+                    } else {
+                        integrityManager.updateManifestInPdfBytes(document.bytes, newManifest)
+                    }
                 DocumentFormatV4.DOCX ->
                     integrityManager.updateManifestInDocxBytes(document.bytes, newManifest)
                 DocumentFormatV4.PNG,
@@ -289,7 +343,11 @@ class CoSignManager(
                 DocumentFormatV4.JPEG,
                 DocumentFormatV4.WEBP,
                 DocumentFormatV4.BMP ->
-                    integrityManager.updateManifestInImageBytes(document.bytes, newManifest)
+                    if (drawn != null) {
+                        integrityManager.embedManifestInImageBytes(drawn, newManifest)
+                    } else {
+                        integrityManager.updateManifestInImageBytes(document.bytes, newManifest)
+                    }
                 else -> throw IllegalStateException("Unsupported format for co-signing.")
             }
         }
@@ -316,6 +374,22 @@ class CoSignManager(
 
         withContext(Dispatchers.IO) {
             outputFile.writeBytes(updatedBytes)
+        }
+
+        // A signature drawn on the page changes the document, so check the new copy
+        // really verifies before handing it over. This catches, for example, a
+        // signature placed over the QR code.
+        if (visualSignature != null) {
+            val check = verificationHelper.verifyStampedFile(Uri.fromFile(outputFile), outputFile.name)
+            val passed = check.isVerified || check.status == VerificationStatus.PENDING_COSIGNATURES
+            if (!passed) {
+                outputFile.delete()
+                throw IllegalStateException(
+                    "The signed copy did not pass verification, so it was discarded. " +
+                        "Your signature may be covering the QR code or a stamp. " +
+                        "Place it somewhere else on the page and try again.\n\n" + check.message
+                )
+            }
         }
 
         return CoSignResult(
