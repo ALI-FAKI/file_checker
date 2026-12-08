@@ -20,6 +20,8 @@ import com.ali.receiptshield.data.StampRepository
 import com.ali.receiptshield.databinding.ActivityCosignBinding
 import com.ali.receiptshield.files.DocumentStampHelper
 import com.ali.receiptshield.files.StampFileHelper
+import com.ali.receiptshield.qr.QrPlacement
+import com.ali.receiptshield.qr.QrPlacementEditorActivity
 import com.ali.receiptshield.signature.DocumentSignature
 import com.ali.receiptshield.signature.SignatureEditorActivity
 import com.ali.receiptshield.signature.SignaturePlacement
@@ -70,6 +72,9 @@ class CoSignActivity : AppCompatActivity() {
     private var reviewPendingUri: Uri? = null
     private var pendingSignUri: Uri? = null
     private var pendingSignatureFile: File? = null
+    private var pendingSignaturePlacement: SignaturePlacement? = null
+    private var pendingWantsSignature = false
+    private var pendingWantsSeal = false
 
     private val pickFileToSign =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -81,7 +86,7 @@ class CoSignActivity : AppCompatActivity() {
             uri?.let { runStatusCheck(it) }
         }
 
-    // Step 1 of drawing: the person draws their signature.
+    // Drawing step 1: the person draws their signature.
     private val signatureEditorLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val uri = pendingSignUri
@@ -104,28 +109,51 @@ class CoSignActivity : AppCompatActivity() {
             launchPlacementEditor(uri, file)
         }
 
-    // Step 2 of drawing: the person places the signature on the real page.
+    // Drawing step 2: the person places the signature on the real page.
     private val placementEditorLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val uri = pendingSignUri
-            val file = pendingSignatureFile
             val data = result.data
 
-            if (result.resultCode != RESULT_OK || uri == null || file == null || data == null) {
+            if (result.resultCode != RESULT_OK || uri == null || data == null) {
                 clearPendingSign()
                 Toast.makeText(this, "Signing cancelled", Toast.LENGTH_SHORT).show()
                 return@registerForActivityResult
             }
 
-            val placement = SignaturePlacement(
+            pendingSignaturePlacement = SignaturePlacement(
                 pageIndex = data.getIntExtra(SignaturePlacementEditorActivity.EXTRA_PAGE_INDEX, 0),
                 x = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_X, 0.12f),
                 y = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_Y, 0.78f),
                 width = data.getFloatExtra(SignaturePlacementEditorActivity.EXTRA_WIDTH, 0.32f)
             ).normalized()
 
-            clearPendingSign()
-            runAddSignature(uri, DocumentSignature(signatureFile = file, placement = placement))
+            if (pendingWantsSeal) {
+                launchSealPlacementEditor(uri)
+            } else {
+                finishDrawFlow(null)
+            }
+        }
+
+    // Drawing step 3 (only when a QR seal was chosen): the person places the seal.
+    private val sealPlacementLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val data = result.data
+
+            if (result.resultCode != RESULT_OK || pendingSignUri == null || data == null) {
+                clearPendingSign()
+                Toast.makeText(this, "Signing cancelled", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+
+            val placement = QrPlacement(
+                pageIndex = data.getIntExtra(QrPlacementEditorActivity.EXTRA_PAGE_INDEX, 0),
+                x = data.getFloatExtra(QrPlacementEditorActivity.EXTRA_X, 0.68f),
+                y = data.getFloatExtra(QrPlacementEditorActivity.EXTRA_Y, 0.72f),
+                width = data.getFloatExtra(QrPlacementEditorActivity.EXTRA_WIDTH, 0.22f)
+            ).normalized()
+
+            finishDrawFlow(placement)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -342,7 +370,7 @@ class CoSignActivity : AppCompatActivity() {
                 .setMessage(
                     "$name\n\n" +
                         "ReceiptShield will first verify the file, then add your digital signature as $signer. " +
-                        "Word files cannot show a drawn signature yet.\n\n" +
+                        "Word files cannot show a signature or seal on the page yet.\n\n" +
                         "Your original file is not changed. You get a new signed copy."
                 )
                 .setPositiveButton("Sign") { _, _ -> runAddSignature(uri, null) }
@@ -350,24 +378,53 @@ class CoSignActivity : AppCompatActivity() {
             builder
                 .setMessage(
                     "$name\n\n" +
-                        "Draw signature: you draw your signature, place it on the page, and ReceiptShield " +
-                        "verifies the file and signs it as $signer.\n\n" +
-                        "Digital only: nothing is drawn on the page. Your signature is recorded inside the file.\n\n" +
+                        "Next you choose what goes on the page: your drawn signature, your QR seal, both, " +
+                        "or nothing. ReceiptShield then verifies the file and signs it as $signer.\n\n" +
                         "Your original file is not changed. You get a new signed copy."
                 )
-                .setPositiveButton("Draw signature") { _, _ -> startDrawFlow(uri) }
-                .setNegativeButton("Digital only") { _, _ -> runAddSignature(uri, null) }
+                .setPositiveButton("Continue") { _, _ -> chooseMarks(uri) }
         }
 
         builder
             .setNeutralButton("Open first") { _, _ -> openForReview(uri) }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun startDrawFlow(uri: Uri) {
+    /** Signature, QR seal, both, or neither. Each is placed wherever the signer wants. */
+    private fun chooseMarks(uri: Uri) {
+        AlertDialog.Builder(this)
+            .setTitle("What goes on the page?")
+            .setItems(
+                arrayOf(
+                    "Signature and QR seal",
+                    "Signature only",
+                    "QR seal only",
+                    "Nothing (digital signature only)"
+                )
+            ) { _, which ->
+                when (which) {
+                    0 -> startDrawFlow(uri, wantsSignature = true, wantsSeal = true)
+                    1 -> startDrawFlow(uri, wantsSignature = true, wantsSeal = false)
+                    2 -> startDrawFlow(uri, wantsSignature = false, wantsSeal = true)
+                    else -> runAddSignature(uri, null)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun startDrawFlow(uri: Uri, wantsSignature: Boolean, wantsSeal: Boolean) {
+        clearPendingSign()
         pendingSignUri = uri
-        pendingSignatureFile = null
-        signatureEditorLauncher.launch(Intent(this, SignatureEditorActivity::class.java))
+        pendingWantsSignature = wantsSignature
+        pendingWantsSeal = wantsSeal
+
+        if (wantsSignature) {
+            signatureEditorLauncher.launch(Intent(this, SignatureEditorActivity::class.java))
+        } else {
+            launchSealPlacementEditor(uri)
+        }
     }
 
     private fun launchPlacementEditor(documentUri: Uri, signatureFile: File) {
@@ -378,9 +435,42 @@ class CoSignActivity : AppCompatActivity() {
         placementEditorLauncher.launch(intent)
     }
 
+    private fun launchSealPlacementEditor(documentUri: Uri) {
+        val intent = Intent(this, QrPlacementEditorActivity::class.java).apply {
+            putExtra(QrPlacementEditorActivity.EXTRA_DOCUMENT_URI, documentUri)
+            putExtra(QrPlacementEditorActivity.EXTRA_QR_CONTENT, "RS_V4:COSIGN_SEAL_PREVIEW")
+        }
+        sealPlacementLauncher.launch(intent)
+    }
+
+    /** All choices are made: build what to place and run the signing. */
+    private fun finishDrawFlow(sealPlacement: QrPlacement?) {
+        val uri = pendingSignUri
+        val file = pendingSignatureFile
+        val placement = pendingSignaturePlacement
+
+        val signature = if (pendingWantsSignature && file != null && placement != null) {
+            DocumentSignature(signatureFile = file, placement = placement)
+        } else {
+            null
+        }
+
+        clearPendingSign()
+
+        if (uri == null || (signature == null && sealPlacement == null)) {
+            Toast.makeText(this, "Nothing to place. Signing cancelled.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        runAddSignature(uri, VisualMark(signature = signature, qrPlacement = sealPlacement))
+    }
+
     private fun clearPendingSign() {
         pendingSignUri = null
         pendingSignatureFile = null
+        pendingSignaturePlacement = null
+        pendingWantsSignature = false
+        pendingWantsSeal = false
     }
 
     private fun openForReview(uri: Uri) {
@@ -399,14 +489,14 @@ class CoSignActivity : AppCompatActivity() {
         }
     }
 
-    private fun runAddSignature(uri: Uri, visual: DocumentSignature?) {
+    private fun runAddSignature(uri: Uri, mark: VisualMark?) {
         lifecycleScope.launch {
             setBusy(true)
             hideResult()
             try {
-                val result = manager.addMySignature(uri, visual) { signer -> askToTrust(signer) }
+                val result = manager.addMySignature(uri, mark) { signer -> askToTrust(signer) }
                 lastResult = result
-                showSignedResult(result, visual != null)
+                showSignedResult(result, mark)
             } catch (e: Exception) {
                 lastResult = null
                 showResult(
@@ -450,16 +540,22 @@ class CoSignActivity : AppCompatActivity() {
             dialog.show()
         }
 
-    private fun showSignedResult(result: CoSignResult, drawn: Boolean) {
+    private fun showSignedResult(result: CoSignResult, mark: VisualMark?) {
         val required = result.manifest.requiredCoSigners
         val missing = result.stillMissing
 
         val body = buildString {
             append("Signed as: ${result.signedAs}\n")
-            append(
-                if (drawn) "Your drawn signature was placed on the page and your digital signature was recorded.\n"
-                else "Digital signature recorded. Nothing was drawn on the page.\n"
-            )
+            val placed = when {
+                mark == null -> "Digital signature recorded. Nothing was placed on the page.\n"
+                mark.signature != null && mark.qrPlacement != null ->
+                    "Your signature and QR seal were placed on the page, and your digital signature was recorded.\n"
+                mark.signature != null ->
+                    "Your signature was placed on the page, and your digital signature was recorded.\n"
+                else ->
+                    "Your QR seal was placed on the page, and your digital signature was recorded.\n"
+            }
+            append(placed)
             append("New signed copy: ${result.outputFile.name}\n")
             append("Your original file was not changed. Use Save file or Share file to keep or send this new copy.\n\n")
             when {
