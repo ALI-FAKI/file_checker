@@ -1,15 +1,18 @@
 package com.ali.receiptshield.cosign
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Base64
 import com.ali.receiptshield.crypto.DocumentFormatV4
 import com.ali.receiptshield.crypto.IntegrityManifestV4
+import com.ali.receiptshield.crypto.ReceiptKeyManager
 import com.ali.receiptshield.crypto.ReceiptSecurityManager
 import com.ali.receiptshield.crypto.RsV4IntegrityManager
 import com.ali.receiptshield.crypto.TrustedIssuerRegistry
 import com.ali.receiptshield.crypto.VerificationStatus
 import com.ali.receiptshield.data.StampRepository
+import com.ali.receiptshield.qr.QrPlacement
 import com.ali.receiptshield.signature.DocumentSignature
 import com.ali.receiptshield.files.StampFileHelper
 import com.ali.receiptshield.verification.VerificationHelper
@@ -68,6 +71,15 @@ data class CoSignResult(
     val stillMissing: List<String>
 )
 
+/**
+ * What a co-signer puts on the page. Either part can be missing, but not both:
+ * a drawn signature, a QR seal, or both, each at the place the signer chose.
+ */
+data class VisualMark(
+    val signature: DocumentSignature?,
+    val qrPlacement: QrPlacement?
+)
+
 /** Someone whose signature is valid but whose key this phone has not trusted yet. */
 data class UntrustedSigner(
     val issuerId: String,
@@ -92,6 +104,8 @@ class CoSignManager(
     private val repository: StampRepository,
     private val fileHelper: StampFileHelper
 ) {
+
+    private val keyManager = ReceiptKeyManager()
 
     private class LoadedDocument(
         val bytes: ByteArray,
@@ -178,14 +192,14 @@ class CoSignManager(
     // ---------------------------------------------------------
 
     /**
-     * @param visualSignature when set, the person's drawn signature is placed on the
-     * document (PDF and images). When null, only the digital signature is added.
+     * @param mark when set, the person's drawn signature and/or QR seal is placed on
+     * the document (PDF and images). When null, only the digital signature is added.
      * @param confirmTrust called when someone on the document is not trusted on this
      * phone yet. Return true to trust them and carry on, false to stop.
      */
     suspend fun addMySignature(
         uri: Uri,
-        visualSignature: DocumentSignature?,
+        mark: VisualMark?,
         confirmTrust: suspend (UntrustedSigner) -> Boolean
     ): CoSignResult {
         val fileName = fileHelper.getFileName(uri)
@@ -273,47 +287,80 @@ class CoSignManager(
             throw IllegalStateException("Issuer '$activeIssuer' has already signed this document.")
         }
 
-        // Optional: draw the person's signature on the document. The result is
-        // measured here so their digital signature can cover exactly what they left.
+        // Optional: put the person's signature and/or QR seal on the document. The
+        // result is measured here so their digital signature covers exactly what
+        // they left behind.
         var drawnBytes: ByteArray? = null
         var documentDigest = ""
 
-        if (visualSignature != null) {
-            if (!visualSignature.isReadyForProcessing()) {
+        if (mark != null) {
+            val drawnSignature = mark.signature
+            if (drawnSignature == null && mark.qrPlacement == null) {
+                throw IllegalStateException("Nothing was chosen to place on the document.")
+            }
+            if (drawnSignature != null && !drawnSignature.isReadyForProcessing()) {
                 throw IllegalStateException("Your drawn signature is missing. Please try again.")
             }
 
-            when (document.format) {
-                DocumentFormatV4.PDF -> {
-                    val drawn = withContext(Dispatchers.Default) {
-                        SignatureOverlay.drawOnPdf(
-                            SignatureOverlay.stripPdfManifest(document.bytes),
-                            visualSignature
+            // The seal is a small QR code signed by this person's own key.
+            var sealBitmap: Bitmap? = null
+            try {
+                if (mark.qrPlacement != null) {
+                    val sealText = withContext(Dispatchers.Default) {
+                        CoSignSeal.create(
+                            keyManager = keyManager,
+                            receiptId = manifest.receiptId,
+                            originalDocSha256 = manifest.originalDocSha256,
+                            issuerId = activeIssuer,
+                            timestampMillis = System.currentTimeMillis()
                         )
                     }
-                    documentDigest = withContext(Dispatchers.Default) {
-                        integrityManager.computePdfRenderedPagesDigest(drawn)
-                    }
-                    drawnBytes = drawn
+                    sealBitmap = withContext(Dispatchers.Default) {
+                        securityManager.generateQRCodeBitmap(sealText)
+                    } ?: throw IllegalStateException("Could not create your seal QR code.")
                 }
 
-                DocumentFormatV4.PNG,
-                DocumentFormatV4.JPG,
-                DocumentFormatV4.JPEG,
-                DocumentFormatV4.WEBP,
-                DocumentFormatV4.BMP -> {
-                    val extracted = integrityManager.extractManifestAndCleanImageBytes(document.bytes)
-                        ?: throw IllegalStateException("The document image could not be read.")
-                    val drawn = withContext(Dispatchers.Default) {
-                        SignatureOverlay.drawOnImage(extracted.first, visualSignature)
+                when (document.format) {
+                    DocumentFormatV4.PDF -> {
+                        val drawn = withContext(Dispatchers.Default) {
+                            SignatureOverlay.drawOnPdf(
+                                SignatureOverlay.stripPdfManifest(document.bytes),
+                                drawnSignature,
+                                sealBitmap,
+                                mark.qrPlacement
+                            )
+                        }
+                        documentDigest = withContext(Dispatchers.Default) {
+                            integrityManager.computePdfRenderedPagesDigest(drawn)
+                        }
+                        drawnBytes = drawn
                     }
-                    documentDigest = integrityManager.sha256(drawn)
-                    drawnBytes = drawn
-                }
 
-                else -> throw IllegalStateException(
-                    "Drawn signatures are not available for Word files yet. Use a digital signature only."
-                )
+                    DocumentFormatV4.PNG,
+                    DocumentFormatV4.JPG,
+                    DocumentFormatV4.JPEG,
+                    DocumentFormatV4.WEBP,
+                    DocumentFormatV4.BMP -> {
+                        val extracted = integrityManager.extractManifestAndCleanImageBytes(document.bytes)
+                            ?: throw IllegalStateException("The document image could not be read.")
+                        val drawn = withContext(Dispatchers.Default) {
+                            SignatureOverlay.drawOnImage(
+                                extracted.first,
+                                drawnSignature,
+                                sealBitmap,
+                                mark.qrPlacement
+                            )
+                        }
+                        documentDigest = integrityManager.sha256(drawn)
+                        drawnBytes = drawn
+                    }
+
+                    else -> throw IllegalStateException(
+                        "Signatures and seals cannot be placed on Word files yet. Use a digital signature only."
+                    )
+                }
+            } finally {
+                sealBitmap?.recycle()
             }
         }
 
@@ -379,14 +426,14 @@ class CoSignManager(
         // A signature drawn on the page changes the document, so check the new copy
         // really verifies before handing it over. This catches, for example, a
         // signature placed over the QR code.
-        if (visualSignature != null) {
+        if (mark != null) {
             val check = verificationHelper.verifyStampedFile(Uri.fromFile(outputFile), outputFile.name)
             val passed = check.isVerified || check.status == VerificationStatus.PENDING_COSIGNATURES
             if (!passed) {
                 outputFile.delete()
                 throw IllegalStateException(
                     "The signed copy did not pass verification, so it was discarded. " +
-                        "Your signature may be covering the QR code or a stamp. " +
+                        "Your signature or seal may be covering the document's QR code or a stamp. " +
                         "Place it somewhere else on the page and try again.\n\n" + check.message
                 )
             }
