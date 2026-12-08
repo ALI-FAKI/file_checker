@@ -2,32 +2,31 @@
 package com.ali.receiptshield
 
 import net.lingala.zip4j.ZipFile
+import net.lingala.zip4j.exception.WrongPasswordException
 import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.AesKeyStrength
 import net.lingala.zip4j.model.enums.CompressionMethod
 import net.lingala.zip4j.model.enums.EncryptionMethod
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 
 /**
  * Offline WinZip AES-256 file encryption and decryption.
  *
- * The encrypted archive contains one file with its original filename.
- * This format is intended to interoperate with Python pyzipper WZ_AES.
+ * Compatible format target: Python pyzipper WZ_AES.
  */
 object WinZipAesFileManager {
 
     private const val BUFFER_SIZE = 64 * 1024
 
     /**
-     * Encrypts one file into a password-protected AES-256 ZIP archive.
-     *
-     * @param inputFile Original file.
-     * @param outputZip Destination encrypted ZIP file.
-     * @param password Password supplied by the user.
-     * @param useCompression True for DEFLATE, false for STORE.
+     * Specific exception used by the controller to identify
+     * an incorrect password without counting unrelated errors.
      */
+    class IncorrectFilePasswordException(
+        message: String = "Incorrect file password."
+    ) : Exception(message)
+
     @Throws(Exception::class)
     fun encrypt(
         inputFile: File,
@@ -48,7 +47,9 @@ object WinZipAesFileManager {
 
         outputZip.parentFile?.let {
             if (!it.exists() && !it.mkdirs()) {
-                throw IllegalStateException("Could not create output directory.")
+                throw IllegalStateException(
+                    "Could not create output directory."
+                )
             }
         }
 
@@ -74,7 +75,9 @@ object WinZipAesFileManager {
             zipFile.addFile(inputFile, parameters)
 
             if (!outputZip.exists() || outputZip.length() == 0L) {
-                throw IllegalStateException("Encryption did not produce a valid output file.")
+                throw IllegalStateException(
+                    "Encryption did not produce a valid output file."
+                )
             }
 
             return outputZip
@@ -85,16 +88,6 @@ object WinZipAesFileManager {
         }
     }
 
-    /**
-     * Decrypts a single-file AES-encrypted ZIP archive.
-     *
-     * The extracted filename is taken from the ZIP entry, but directory
-     * paths and unsafe filenames are rejected.
-     *
-     * @param inputZip Encrypted ZIP archive.
-     * @param outputDirectory Destination directory.
-     * @param password Password supplied by the user.
-     */
     @Throws(Exception::class)
     fun decrypt(
         inputZip: File,
@@ -109,7 +102,9 @@ object WinZipAesFileManager {
         }
 
         if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
-            throw IllegalStateException("Could not create output directory.")
+            throw IllegalStateException(
+                "Could not create output directory."
+            )
         }
 
         require(outputDirectory.isDirectory) {
@@ -117,7 +112,12 @@ object WinZipAesFileManager {
         }
 
         val zipFile = ZipFile(inputZip, password)
-        val headers = zipFile.fileHeaders
+
+        val headers = try {
+            zipFile.fileHeaders
+        } catch (exception: WrongPasswordException) {
+            throw IncorrectFilePasswordException()
+        }
 
         require(headers.size == 1) {
             "This archive must contain exactly one file."
@@ -154,12 +154,17 @@ object WinZipAesFileManager {
 
         try {
             zipFile.getInputStream(header).use { input ->
+
                 FileOutputStream(outputFile).use { output ->
 
                     val buffer = ByteArray(BUFFER_SIZE)
 
                     while (true) {
-                        val bytesRead = input.read(buffer)
+                        val bytesRead = try {
+                            input.read(buffer)
+                        } catch (exception: WrongPasswordException) {
+                            throw IncorrectFilePasswordException()
+                        }
 
                         if (bytesRead == -1) {
                             break
@@ -174,6 +179,14 @@ object WinZipAesFileManager {
 
             return outputFile
 
+        } catch (exception: IncorrectFilePasswordException) {
+            outputFile.delete()
+            throw exception
+
+        } catch (exception: WrongPasswordException) {
+            outputFile.delete()
+            throw IncorrectFilePasswordException()
+
         } catch (exception: Exception) {
             outputFile.delete()
             throw exception
@@ -181,8 +194,8 @@ object WinZipAesFileManager {
     }
 
     private fun validatePassword(password: CharArray) {
-        require(password.isNotEmpty()) {
-            "Password cannot be empty."
+        require(password.size >= 4) {
+            "Password must contain at least 4 characters."
         }
     }
 
