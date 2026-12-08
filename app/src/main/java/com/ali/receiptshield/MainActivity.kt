@@ -67,7 +67,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "ReceiptShield"
-        private const val MAX_FILE_SIZE_BYTES = 50L * 1024L * 1024L  // 50 MB
+        private const val MAX_FILE_SIZE_BYTES = 50L * 1024L * 1024L
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -108,8 +108,6 @@ class MainActivity : AppCompatActivity() {
             uri?.let { runVerification(it) }
         }
 
-    // Signers chosen on the Co-Sign screen. Held only until the file picker
-    // returns, then cleared, so a normal stamp can never pick them up by accident.
     private var coSignSignersForPicker: List<String> = emptyList()
 
     private val pickFileToStartCoSign =
@@ -121,8 +119,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    // The separate Co-Sign screen. It either returns the signers who must sign a
-    // new document, or the path of a file it just signed so we can verify it.
     private val coSignLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
@@ -152,7 +148,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    // LIVE CAMERA SCANNER
     private val qrScannerLauncher =
         registerForActivityResult(ScanContract()) { result ->
             val scannedText = result.contents
@@ -267,7 +262,6 @@ class MainActivity : AppCompatActivity() {
 
             setupNavigation()
             setupActions()
-            setupIssuerManagementButton()
             renderStampedFiles()
 
         } catch (t: Throwable) {
@@ -290,8 +284,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         try {
-            // New RS_V4 stamps and co-signatures use issuer-specific keys.
-            // Register the matching public key, not the legacy shared key.
             val publicKey = ReceiptKeyManager()
                 .getPublicKeyBase64(cleanIssuerId)
 
@@ -329,7 +321,11 @@ class MainActivity : AppCompatActivity() {
                 try {
                     startActivity(Intent(this@MainActivity, IssuerManagementActivity::class.java))
                 } catch (e: Exception) {
-                    Toast.makeText(this@MainActivity, "Unable to open issuer management: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Unable to open issuer management: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         }
@@ -364,7 +360,6 @@ class MainActivity : AppCompatActivity() {
                         else -> StampMode.QR_AND_SIGNATURE
                     }
 
-                    // Word files need a QR code to carry the signed record.
                     if (mode == StampMode.SIGNATURE_ONLY && extension == "docx") {
                         Toast.makeText(
                             this,
@@ -414,7 +409,6 @@ class MainActivity : AppCompatActivity() {
 
                 if (originalBytes.isEmpty()) throw Exception("The selected file is empty")
 
-                // PREVENT DOUBLE STAMPING
                 val existingManifest: IntegrityManifestV4? = withContext(Dispatchers.Default) {
                     when (extension) {
                         "pdf" -> integrityManager.extractManifestFromPdfBytes(originalBytes)
@@ -568,15 +562,38 @@ class MainActivity : AppCompatActivity() {
     private fun setupNavigation() {
         binding.bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
-                R.id.nav_stamp -> { showSection("stamp"); true }
+                R.id.nav_stamp -> {
+                    showSection("stamp")
+                    true
+                }
+
                 R.id.nav_cosign -> {
-                    // Opens its own screen. Returning false keeps the current tab highlighted.
-                    coSignLauncher.launch(Intent(this, CoSignActivity::class.java))
+                    coSignLauncher.launch(
+                        Intent(this, CoSignActivity::class.java)
+                    )
                     false
                 }
-                R.id.nav_verify -> { showSection("verify"); true }
-                R.id.nav_history -> { renderStampedFiles(); showSection("history"); true }
-                R.id.nav_settings -> { binding.tvIssuerSavedMsg.text = ""; showSection("settings"); true }
+
+                R.id.nav_verify -> {
+                    showSection("verify")
+                    true
+                }
+
+                R.id.nav_history -> {
+                    renderStampedFiles()
+                    showSection("history")
+                    true
+                }
+
+                R.id.nav_encrypt -> {
+                    Toast.makeText(
+                        this,
+                        "File Encryption screen is being integrated.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    false
+                }
+
                 else -> false
             }
         }
@@ -594,7 +611,6 @@ class MainActivity : AppCompatActivity() {
         binding.btnCreateStamp.setOnClickListener { pickFileForStamp.launch("*/*") }
         binding.btnVerifyDoc.setOnClickListener { pickFileToVerify.launch("*/*") }
 
-        // LIVE CAMERA SCANNER
         binding.btnScanQrCamera.setOnClickListener {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.CAMERA), 100)
@@ -605,23 +621,61 @@ class MainActivity : AppCompatActivity() {
 
         // 3-DOT MENU LOGIC
         binding.btnMenu.setOnClickListener {
-            val options = arrayOf("About ReceiptShield", "Clear App Cache", "Close")
+            val options = arrayOf(
+                "Issuer Settings",
+                "Manage Trusted Issuers",
+                "About ReceiptShield",
+                "Clear App Cache",
+                "Close"
+            )
+
             AlertDialog.Builder(this)
                 .setTitle("Menu")
                 .setItems(options) { dialog, which ->
                     when (which) {
                         0 -> {
+                            binding.tvIssuerSavedMsg.text = ""
+                            showSection("settings")
+                        }
+
+                        1 -> {
+                            try {
+                                startActivity(
+                                    Intent(
+                                        this@MainActivity,
+                                        IssuerManagementActivity::class.java
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Unable to open issuer management: ${e.message}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+
+                        2 -> {
                             AlertDialog.Builder(this)
                                 .setTitle("About ReceiptShield V4.5")
-                                .setMessage("100% Offline Cryptographic Document Verification.\n\nBuilt for enterprise-grade multi-signature workflows.")
+                                .setMessage(
+                                    "100% Offline Cryptographic Document Verification.\n\n" +
+                                        "Built for enterprise-grade multi-signature workflows."
+                                )
                                 .setPositiveButton("OK", null)
                                 .show()
                         }
-                        1 -> {
+
+                        3 -> {
                             cacheDir.deleteRecursively()
-                            Toast.makeText(this, "Cache cleared", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Cache cleared",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
-                        2 -> dialog.dismiss()
+
+                        4 -> dialog.dismiss()
                     }
                 }
                 .show()
@@ -723,9 +777,6 @@ class MainActivity : AppCompatActivity() {
 
                 val formatV4 = DocumentFormatV4.fromFileNameOrMime(fileName, mime)
 
-                // Required co-signers (empty for a normal single-signer stamp).
-                // Worked out once here so the QR's manifest and the embedded manifest
-                // always carry exactly the same list.
                 val coSigners = requiredCoSigners
                     .map { it.trim() }
                     .filter { it.isNotBlank() && it != issuer.trim() }
@@ -1009,7 +1060,6 @@ class MainActivity : AppCompatActivity() {
             binding.btnTrustIssuer.setOnClickListener(null)
 
             try {
-                // A co-signer's seal is a separate QR code from the document's own one.
                 val seal = CoSignSeal.check(payloadString, trustedIssuerRegistry) {
                     dateFormatter.format(Date(it))
                 }
@@ -1027,7 +1077,7 @@ class MainActivity : AppCompatActivity() {
                         binding.btnTrustIssuer.setOnClickListener {
                             val registered = trustedIssuerRegistry.registerIssuer(sealIssuerId, sealPublicKey)
                             if (registered) {
-                                Toast.makeText(this@MainActivity, "Issuer trusted. Scan again to re-verify.", Toast.LENGTH_LONG).show()
+                                Toast.makeText(this@MainActivity, "Issuer trusted. Re-verifying…", Toast.LENGTH_LONG).show()
                                 binding.btnTrustIssuer.visibility = View.GONE
                             } else {
                                 Toast.makeText(this@MainActivity, "Could not register issuer.", Toast.LENGTH_LONG).show()
