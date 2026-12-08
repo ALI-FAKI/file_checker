@@ -79,6 +79,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var verificationHelper: VerificationHelper
     private lateinit var trustedIssuerRegistry: TrustedIssuerRegistry
 
+    // INSTRUCTION 1: Added FileEncryptionController
+    private lateinit var encryptionController: FileEncryptionController
+
     private var latestOutputFile: File? = null
     private var latestMimeType: String = "*/*"
 
@@ -237,6 +240,9 @@ class MainActivity : AppCompatActivity() {
         try {
             binding = ActivityMainBinding.inflate(layoutInflater)
             setContentView(binding.root)
+
+            // INSTRUCTION 2: Initialize the controller
+            encryptionController = FileEncryptionController(this, binding)
 
             securityManager = ReceiptSecurityManager()
             integrityManager = RsV4IntegrityManager(securityManager)
@@ -585,13 +591,10 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
 
+                // INSTRUCTION 3: Encrypt branch updated
                 R.id.nav_encrypt -> {
-                    Toast.makeText(
-                        this,
-                        "File Encryption screen is being integrated.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    false
+                    encryptionController.showEncryptionScreen()
+                    true
                 }
 
                 else -> false
@@ -599,11 +602,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // INSTRUCTION 4: Updated showSection
     private fun showSection(section: String) {
-        binding.sectionStamp.visibility = if (section == "stamp") View.VISIBLE else View.GONE
-        binding.sectionVerify.visibility = if (section == "verify") View.VISIBLE else View.GONE
-        binding.sectionHistory.visibility = if (section == "history") View.VISIBLE else View.GONE
-        binding.sectionSettings.visibility = if (section == "settings") View.VISIBLE else View.GONE
+        binding.sectionStamp.visibility =
+            if (section == "stamp") View.VISIBLE else View.GONE
+
+        binding.sectionVerify.visibility =
+            if (section == "verify") View.VISIBLE else View.GONE
+
+        binding.sectionHistory.visibility =
+            if (section == "history") View.VISIBLE else View.GONE
+
+        binding.sectionSettings.visibility =
+            if (section == "settings") View.VISIBLE else View.GONE
+
+        binding.sectionEncrypt.visibility = View.GONE
+
         binding.scrollContent.scrollTo(0, 0)
     }
 
