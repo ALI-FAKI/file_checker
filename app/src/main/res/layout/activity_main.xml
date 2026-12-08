@@ -1,3 +1,4 @@
+
 <?xml version="1.0" encoding="utf-8"?>
 <androidx.constraintlayout.widget.ConstraintLayout
     xmlns:android="http://schemas.android.com/apk/res/android"
@@ -47,7 +48,6 @@
                 android:textSize="13sp" />
         </LinearLayout>
 
-        <!-- 3-DOT MENU BUTTON -->
         <ImageButton
             android:id="@+id/btnMenu"
             android:layout_width="48dp"
@@ -115,7 +115,6 @@
                     android:textColor="#5F6368"
                     android:textSize="13sp" />
 
-                <!-- File Actions (Save & Share the resulting file) -->
                 <LinearLayout
                     android:id="@+id/fileActionsRow"
                     android:layout_width="match_parent"
@@ -200,7 +199,6 @@
                     app:backgroundTint="#0F9D58"
                     app:cornerRadius="12dp" />
 
-                <!-- LIVE CAMERA SCAN BUTTON -->
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnScanQrCamera"
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
@@ -216,7 +214,6 @@
                     app:strokeColor="#0F9D58"
                     app:strokeWidth="2dp" />
 
-                <!-- Live Scanner Tip -->
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -227,7 +224,6 @@
                     android:textSize="12sp"
                     android:textStyle="italic" />
 
-                <!-- TRUST ISSUER BUTTON (hidden until needed) -->
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnTrustIssuer"
                     android:layout_width="match_parent"
@@ -359,6 +355,188 @@
                     android:layout_marginTop="8dp"
                     android:textColor="#0F9D58"
                     android:textSize="14sp" />
+            </LinearLayout>
+
+            <!-- SECTION 5: OFFLINE FILE ENCRYPTION -->
+            <LinearLayout
+                android:id="@+id/sectionEncrypt"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#FFFFFF"
+                android:orientation="vertical"
+                android:padding="16dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Secure Your Files"
+                    android:textColor="#1A1C1E"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="Encrypt or decrypt files directly on your device. Your files and passwords are not sent to a server. This feature works offline."
+                    android:textColor="#5F6368"
+                    android:textSize="14sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnPickEncryptionFile"
+                    android:layout_width="match_parent"
+                    android:layout_height="54dp"
+                    android:layout_marginTop="18dp"
+                    android:text="Choose File"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp"
+                    android:textStyle="bold"
+                    app:backgroundTint="#1A73E8"
+                    app:cornerRadius="10dp" />
+
+                <TextView
+                    android:id="@+id/tvEncryptionFileName"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="#F4F6F9"
+                    android:padding="12dp"
+                    android:text="No file selected"
+                    android:textColor="#5F6368"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:text="Password"
+                    android:textColor="#1A1C1E"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <EditText
+                    android:id="@+id/etEncryptionPassword"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@android:drawable/edit_text"
+                    android:hint="Enter a strong password"
+                    android:inputType="textPassword"
+                    android:paddingHorizontal="12dp"
+                    android:textColor="#1A1C1E"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:text="Confirm Password (for encryption)"
+                    android:textColor="#1A1C1E"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <EditText
+                    android:id="@+id/etConfirmEncryptionPassword"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@android:drawable/edit_text"
+                    android:hint="Re-enter your password"
+                    android:inputType="textPassword"
+                    android:paddingHorizontal="12dp"
+                    android:textColor="#1A1C1E"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:text="Compression"
+                    android:textColor="#1A1C1E"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <RadioGroup
+                    android:id="@+id/rgEncryptionCompression"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="vertical">
+
+                    <RadioButton
+                        android:id="@+id/rbCompressionDeflate"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="Deflate — smaller encrypted file"
+                        android:textColor="#3C4043"
+                        android:textSize="14sp" />
+
+                    <RadioButton
+                        android:id="@+id/rbCompressionNone"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="None — faster, no compression"
+                        android:textColor="#3C4043"
+                        android:textSize="14sp" />
+                </RadioGroup>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnEncryptFile"
+                    android:layout_width="match_parent"
+                    android:layout_height="54dp"
+                    android:layout_marginTop="18dp"
+                    android:text="Encrypt File"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp"
+                    android:textStyle="bold"
+                    app:backgroundTint="#0F9D58"
+                    app:cornerRadius="10dp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnDecryptFile"
+                    android:layout_width="match_parent"
+                    android:layout_height="54dp"
+                    android:layout_marginTop="10dp"
+                    android:text="Decrypt Secure ZIP"
+                    android:textAllCaps="false"
+                    android:textColor="#1A73E8"
+                    android:textSize="15sp"
+                    android:textStyle="bold"
+                    app:backgroundTint="#FFFFFF"
+                    app:cornerRadius="10dp"
+                    app:strokeColor="#1A73E8"
+                    app:strokeWidth="1.5dp" />
+
+                <TextView
+                    android:id="@+id/tvEncryptionStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="#F4F6F9"
+                    android:padding="14dp"
+                    android:text="Select a file to begin."
+                    android:textColor="#3C4043"
+                    android:textSize="14sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSaveEncryptedFile"
+                    android:layout_width="match_parent"
+                    android:layout_height="50dp"
+                    android:layout_marginTop="12dp"
+                    android:text="Save Result"
+                    android:textAllCaps="false"
+                    android:textColor="#0F9D58"
+                    android:textStyle="bold"
+                    android:visibility="gone"
+                    app:backgroundTint="#FFFFFF"
+                    app:cornerRadius="10dp"
+                    app:strokeColor="#0F9D58"
+                    app:strokeWidth="1.5dp" />
+
             </LinearLayout>
 
         </LinearLayout>
