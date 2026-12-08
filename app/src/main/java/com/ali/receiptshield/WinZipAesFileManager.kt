@@ -1,8 +1,7 @@
-
 package com.ali.receiptshield
 
 import net.lingala.zip4j.ZipFile
-import net.lingala.zip4j.exception.WrongPasswordException
+import net.lingala.zip4j.exception.ZipException
 import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.AesKeyStrength
 import net.lingala.zip4j.model.enums.CompressionMethod
@@ -10,19 +9,10 @@ import net.lingala.zip4j.model.enums.EncryptionMethod
 import java.io.File
 import java.io.FileOutputStream
 
-/**
- * Offline WinZip AES-256 file encryption and decryption.
- *
- * Compatible format target: Python pyzipper WZ_AES.
- */
 object WinZipAesFileManager {
 
     private const val BUFFER_SIZE = 64 * 1024
 
-    /**
-     * Specific exception used by the controller to identify
-     * an incorrect password without counting unrelated errors.
-     */
     class IncorrectFilePasswordException(
         message: String = "Incorrect file password."
     ) : Exception(message)
@@ -113,11 +103,7 @@ object WinZipAesFileManager {
 
         val zipFile = ZipFile(inputZip, password)
 
-        val headers = try {
-            zipFile.fileHeaders
-        } catch (exception: WrongPasswordException) {
-            throw IncorrectFilePasswordException()
-        }
+        val headers = zipFile.fileHeaders
 
         require(headers.size == 1) {
             "This archive must contain exactly one file."
@@ -153,6 +139,7 @@ object WinZipAesFileManager {
         }
 
         try {
+
             zipFile.getInputStream(header).use { input ->
 
                 FileOutputStream(outputFile).use { output ->
@@ -160,15 +147,17 @@ object WinZipAesFileManager {
                     val buffer = ByteArray(BUFFER_SIZE)
 
                     while (true) {
+
                         val bytesRead = try {
                             input.read(buffer)
-                        } catch (exception: WrongPasswordException) {
-                            throw IncorrectFilePasswordException()
+                        } catch (exception: ZipException) {
+                            if (isWrongPassword(exception)) {
+                                throw IncorrectFilePasswordException()
+                            }
+                            throw exception
                         }
 
-                        if (bytesRead == -1) {
-                            break
-                        }
+                        if (bytesRead == -1) break
 
                         output.write(buffer, 0, bytesRead)
                     }
@@ -180,17 +169,29 @@ object WinZipAesFileManager {
             return outputFile
 
         } catch (exception: IncorrectFilePasswordException) {
+
             outputFile.delete()
             throw exception
 
-        } catch (exception: WrongPasswordException) {
+        } catch (exception: ZipException) {
+
             outputFile.delete()
-            throw IncorrectFilePasswordException()
+
+            if (isWrongPassword(exception)) {
+                throw IncorrectFilePasswordException()
+            }
+
+            throw exception
 
         } catch (exception: Exception) {
+
             outputFile.delete()
             throw exception
         }
+    }
+
+    private fun isWrongPassword(exception: ZipException): Boolean {
+        return exception.type == ZipException.Type.WRONG_PASSWORD
     }
 
     private fun validatePassword(password: CharArray) {
