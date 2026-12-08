@@ -1,4 +1,3 @@
-
 package com.ali.receiptshield
 
 import android.net.Uri
@@ -431,7 +430,7 @@ class FileEncryptionController(
             inputType =
                 InputType.TYPE_CLASS_TEXT or
                     InputType.TYPE_TEXT_VARIATION_PASSWORD
-            singleLine = true
+            setSingleLine(true)
         }
 
         val container = LinearLayout(activity).apply {
