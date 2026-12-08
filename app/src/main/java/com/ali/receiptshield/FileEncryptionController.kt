@@ -1,18 +1,26 @@
+
 package com.ali.receiptshield
 
 import android.net.Uri
+import android.text.InputType
 import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.ali.receiptshield.databinding.ActivityMainBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.UUID
+import kotlin.math.min
 
 class FileEncryptionController(
     private val activity: AppCompatActivity,
@@ -24,11 +32,24 @@ class FileEncryptionController(
             200L * 1024L * 1024L
 
         private const val BUFFER_SIZE = 64 * 1024
+
+        private const val MAX_ATTEMPTS = 3
+        private const val INITIAL_LOCK_MINUTES = 15L
+        private const val MAX_LOCK_MINUTES = 24L * 60L
+
+        private const val SECURITY_PREFS =
+            "receiptshield_decryption_security"
     }
 
     private var selectedFile: File? = null
     private var selectedFileName: String = ""
     private var pendingResultFile: File? = null
+
+    private val securityPreferences =
+        activity.getSharedPreferences(
+            SECURITY_PREFS,
+            AppCompatActivity.MODE_PRIVATE
+        )
 
     private val encryptionDirectory: File
         get() = File(activity.cacheDir, "receiptshield_encryption")
@@ -97,6 +118,10 @@ class FileEncryptionController(
         }
     }
 
+    // ============================================================
+    // FILE IMPORT
+    // ============================================================
+
     private fun importSelectedFile(uri: Uri) {
 
         activity.lifecycleScope.launch {
@@ -118,8 +143,6 @@ class FileEncryptionController(
                         )
                     }
 
-                    // Use a unique directory but preserve the original
-                    // sanitized filename inside it.
                     val importDirectory = File(
                         directory,
                         "input_${UUID.randomUUID()}"
@@ -171,17 +194,6 @@ class FileEncryptionController(
                         "Unable to open the selected file."
                     )
 
-                    if (
-                        !destination.exists() ||
-                        destination.length() == 0L
-                    ) {
-                        destination.delete()
-
-                        throw Exception(
-                            "The selected file is empty or unreadable."
-                        )
-                    }
-
                     ImportedFile(
                         destination,
                         originalName
@@ -220,6 +232,10 @@ class FileEncryptionController(
         }
     }
 
+    // ============================================================
+    // ENCRYPTION
+    // ============================================================
+
     private fun encryptSelectedFile() {
 
         val input = selectedFile
@@ -241,9 +257,9 @@ class FileEncryptionController(
                 ?.toString()
                 .orEmpty()
 
-        if (password.isBlank()) {
+        if (password.length < 4) {
             showStatus(
-                "Enter an encryption password.",
+                "Password must contain at least 4 characters.",
                 true
             )
             return
@@ -252,14 +268,6 @@ class FileEncryptionController(
         if (password != confirmation) {
             showStatus(
                 "The passwords do not match.",
-                true
-            )
-            return
-        }
-
-        if (password.length < 8) {
-            showStatus(
-                "Use a password with at least 8 characters.",
                 true
             )
             return
@@ -316,14 +324,15 @@ class FileEncryptionController(
                 binding.btnSaveEncryptedFile.visibility =
                     View.VISIBLE
 
+                val compressionName =
+                    if (useCompression) "Deflate" else "None"
+
                 showStatus(
                     "ENCRYPTION SUCCESSFUL\n\n" +
                         "File: ${output.name}\n" +
                         "Encryption: WinZip AES-256\n" +
-                        "Compression: " +
-                        if (useCompression) "Deflate\n\n"
-                        else "None\n\n" +
-                        "Your file is now password-protected. " +
+                        "Compression: $compressionName\n\n" +
+                        "Your file is password-protected. " +
                         "Save the result to keep it.",
                     false
                 )
@@ -344,6 +353,10 @@ class FileEncryptionController(
         }
     }
 
+    // ============================================================
+    // DECRYPTION - PASSWORD PROMPT
+    // ============================================================
+
     private fun decryptSelectedFile() {
 
         val input = selectedFile
@@ -356,22 +369,140 @@ class FileEncryptionController(
             return
         }
 
-        val password = binding.etEncryptionPassword.text
-            ?.toString()
-            .orEmpty()
+        activity.lifecycleScope.launch {
 
-        if (password.isBlank()) {
-            showStatus(
-                "Enter the password used to encrypt this file.",
-                true
+            setBusy(
+                true,
+                "Checking encrypted file security..."
             )
-            return
+
+            try {
+
+                val fingerprint = withContext(Dispatchers.IO) {
+                    calculateFingerprint(input)
+                }
+
+                val lockUntil = getLockUntil(fingerprint)
+                val currentTime = System.currentTimeMillis()
+
+                if (lockUntil > currentTime) {
+
+                    val remaining = formatRemainingTime(
+                        lockUntil - currentTime
+                    )
+
+                    showStatus(
+                        "FILE TEMPORARILY LOCKED\n\n" +
+                            "Too many incorrect password attempts.\n\n" +
+                            "Try again in $remaining.",
+                        true
+                    )
+
+                    return@launch
+                }
+
+                showDecryptionPasswordDialog(
+                    input,
+                    fingerprint
+                )
+
+            } catch (e: Exception) {
+
+                showStatus(
+                    "Could not prepare decryption: " +
+                        (e.message ?: "Unknown error"),
+                    true
+                )
+
+            } finally {
+
+                setBusy(false, null)
+            }
+        }
+    }
+
+    private fun showDecryptionPasswordDialog(
+        input: File,
+        fingerprint: String
+    ) {
+
+        val passwordInput = EditText(activity).apply {
+            hint = "Enter file password"
+            inputType =
+                InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD
+            singleLine = true
         }
 
-        val passwordChars = password.toCharArray()
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
 
-        binding.etEncryptionPassword.text?.clear()
-        binding.etConfirmEncryptionPassword.text?.clear()
+            val padding = (24 * resources.displayMetrics.density).toInt()
+
+            setPadding(
+                padding,
+                8,
+                padding,
+                0
+            )
+
+            addView(
+                passwordInput,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Decrypt file")
+            .setMessage(
+                "Enter the password used to protect this file."
+            )
+            .setView(container)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Decrypt", null)
+            .create()
+
+        dialog.setOnShowListener {
+
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener {
+
+                    val password =
+                        passwordInput.text.toString()
+
+                    if (password.length < 4) {
+                        passwordInput.error =
+                            "Password must contain at least 4 characters."
+                        return@setOnClickListener
+                    }
+
+                    dialog.dismiss()
+
+                    decryptWithPassword(
+                        input,
+                        fingerprint,
+                        password
+                    )
+                }
+        }
+
+        dialog.show()
+    }
+
+    // ============================================================
+    // DECRYPTION - ATTEMPT HANDLING
+    // ============================================================
+
+    private fun decryptWithPassword(
+        input: File,
+        fingerprint: String,
+        password: String
+    ) {
+
+        val passwordChars = password.toCharArray()
 
         activity.lifecycleScope.launch {
 
@@ -402,6 +533,8 @@ class FileEncryptionController(
                     )
                 }
 
+                clearSecurityState(fingerprint)
+
                 pendingResultFile = output
 
                 binding.btnSaveEncryptedFile.visibility =
@@ -417,12 +550,42 @@ class FileEncryptionController(
 
             } catch (e: Exception) {
 
-                showStatus(
-                    "Decryption failed. Check the password " +
-                        "and ensure the ZIP file is valid.\n\n" +
-                        (e.message ?: "Unknown error"),
-                    true
-                )
+                if (
+                    e is WinZipAesFileManager
+                        .IncorrectFilePasswordException
+                ) {
+
+                    val result = recordIncorrectAttempt(fingerprint)
+
+                    if (result.locked) {
+
+                        showStatus(
+                            "FILE TEMPORARILY LOCKED\n\n" +
+                                "You entered an incorrect password " +
+                                "3 times.\n\n" +
+                                "Try again in " +
+                                formatRemainingTime(result.lockDurationMillis) +
+                                ".",
+                            true
+                        )
+
+                    } else {
+
+                        showStatus(
+                            "Incorrect password.\n\n" +
+                                "${result.attemptsRemaining} attempts remaining.",
+                            true
+                        )
+                    }
+
+                } else {
+
+                    showStatus(
+                        "Decryption failed:\n" +
+                            (e.message ?: "The ZIP file may be damaged."),
+                        true
+                    )
+                }
 
             } finally {
 
@@ -431,6 +594,159 @@ class FileEncryptionController(
             }
         }
     }
+
+    // ============================================================
+    // FILE-SPECIFIC SECURITY
+    // ============================================================
+
+    private data class AttemptResult(
+        val locked: Boolean,
+        val attemptsRemaining: Int,
+        val lockDurationMillis: Long
+    )
+
+    private fun securityKey(
+        fingerprint: String,
+        field: String
+    ): String {
+        return "file_${fingerprint}_$field"
+    }
+
+    private fun getLockUntil(fingerprint: String): Long {
+        return securityPreferences.getLong(
+            securityKey(fingerprint, "lock_until"),
+            0L
+        )
+    }
+
+    private fun recordIncorrectAttempt(
+        fingerprint: String
+    ): AttemptResult {
+
+        val attemptsKey = securityKey(
+            fingerprint,
+            "attempts"
+        )
+
+        val lockCountKey = securityKey(
+            fingerprint,
+            "lock_count"
+        )
+
+        val lockUntilKey = securityKey(
+            fingerprint,
+            "lock_until"
+        )
+
+        val attempts =
+            securityPreferences.getInt(attemptsKey, 0) + 1
+
+        if (attempts < MAX_ATTEMPTS) {
+
+            securityPreferences.edit()
+                .putInt(attemptsKey, attempts)
+                .apply()
+
+            return AttemptResult(
+                locked = false,
+                attemptsRemaining = MAX_ATTEMPTS - attempts,
+                lockDurationMillis = 0L
+            )
+        }
+
+        val previousLockCount =
+            securityPreferences.getInt(lockCountKey, 0)
+
+        val newLockCount = previousLockCount + 1
+
+        val multiplier = 1L shl min(
+            newLockCount - 1,
+            7
+        )
+
+        val lockMinutes = min(
+            INITIAL_LOCK_MINUTES * multiplier,
+            MAX_LOCK_MINUTES
+        )
+
+        val lockDurationMillis =
+            lockMinutes * 60L * 1000L
+
+        val lockUntil =
+            System.currentTimeMillis() + lockDurationMillis
+
+        securityPreferences.edit()
+            .putInt(attemptsKey, 0)
+            .putInt(lockCountKey, newLockCount)
+            .putLong(lockUntilKey, lockUntil)
+            .apply()
+
+        return AttemptResult(
+            locked = true,
+            attemptsRemaining = 0,
+            lockDurationMillis = lockDurationMillis
+        )
+    }
+
+    private fun clearSecurityState(fingerprint: String) {
+
+        securityPreferences.edit()
+            .remove(securityKey(fingerprint, "attempts"))
+            .remove(securityKey(fingerprint, "lock_count"))
+            .remove(securityKey(fingerprint, "lock_until"))
+            .apply()
+    }
+
+    private fun calculateFingerprint(file: File): String {
+
+        val digest = MessageDigest.getInstance("SHA-256")
+
+        FileInputStream(file).use { input ->
+
+            val buffer = ByteArray(BUFFER_SIZE)
+
+            while (true) {
+
+                val count = input.read(buffer)
+
+                if (count == -1) break
+
+                digest.update(buffer, 0, count)
+            }
+        }
+
+        return digest.digest().joinToString("") {
+            "%02x".format(it)
+        }
+    }
+
+    private fun formatRemainingTime(
+        milliseconds: Long
+    ): String {
+
+        val totalMinutes =
+            (milliseconds + 59_999L) / 60_000L
+
+        return if (totalMinutes >= 60L) {
+
+            val hours = totalMinutes / 60L
+            val minutes = totalMinutes % 60L
+
+            if (minutes == 0L) {
+                "$hours hour(s)"
+            } else {
+                "$hours hour(s) and $minutes minute(s)"
+            }
+
+        } else {
+
+            "$totalMinutes minute(s)"
+        }
+    }
+
+    // ============================================================
+    // SAVE RESULT
+    // ============================================================
 
     private fun saveResultToUri(destinationUri: Uri) {
 
@@ -495,6 +811,10 @@ class FileEncryptionController(
             }
         }
     }
+
+    // ============================================================
+    // UTILITIES
+    // ============================================================
 
     private fun getDisplayName(uri: Uri): String {
 
