@@ -23,6 +23,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.ali.receiptshield.cosign.CoSignActivity
+import com.ali.receiptshield.cosign.CoSignSeal
 import com.ali.receiptshield.crypto.DocumentFormatV4
 import com.ali.receiptshield.crypto.IntegrityManifestV4
 import com.ali.receiptshield.crypto.RECEIPT_VERSION_V4
@@ -588,7 +589,8 @@ class MainActivity : AppCompatActivity() {
         binding.sectionSettings.visibility = if (section == "settings") View.VISIBLE else View.GONE
         binding.scrollContent.scrollTo(0, 0)
     }
-        private fun setupActions() {
+
+    private fun setupActions() {
         binding.btnCreateStamp.setOnClickListener { pickFileForStamp.launch("*/*") }
         binding.btnVerifyDoc.setOnClickListener { pickFileToVerify.launch("*/*") }
 
@@ -882,7 +884,7 @@ class MainActivity : AppCompatActivity() {
                                 receiptId = receiptId, documentFormat = formatV4, stampMode = stampModeV4,
                                 originalDocSha256 = originalHash, issuerId = issuer, qrPlacement = qrPlacementMeta,
                                 signatureMeta = signatureMeta, injectedArtifacts = emptyList(), createdAtMillis = timestamp,
-                            requiredCoSigners = coSigners
+                                requiredCoSigners = coSigners
                             )
 
                             val payloadV4 = securityManager.createStampV4(
@@ -1007,6 +1009,34 @@ class MainActivity : AppCompatActivity() {
             binding.btnTrustIssuer.setOnClickListener(null)
 
             try {
+                // A co-signer's seal is a separate QR code from the document's own one.
+                val seal = CoSignSeal.check(payloadString, trustedIssuerRegistry) {
+                    dateFormatter.format(Date(it))
+                }
+
+                if (seal != null) {
+                    binding.progressBar.visibility = View.GONE
+                    binding.tvVerifyStatus.setTextColor(seal.color)
+                    binding.tvVerifyStatus.text = "${seal.title}\n\n${seal.message}"
+
+                    val sealIssuerId = seal.untrustedIssuerId
+                    val sealPublicKey = seal.untrustedPublicKeyBase64
+                    if (sealIssuerId != null && sealPublicKey != null) {
+                        binding.btnTrustIssuer.visibility = View.VISIBLE
+                        binding.btnTrustIssuer.text = "Trust Issuer: $sealIssuerId"
+                        binding.btnTrustIssuer.setOnClickListener {
+                            val registered = trustedIssuerRegistry.registerIssuer(sealIssuerId, sealPublicKey)
+                            if (registered) {
+                                Toast.makeText(this@MainActivity, "Issuer trusted. Scan again to re-verify.", Toast.LENGTH_LONG).show()
+                                binding.btnTrustIssuer.visibility = View.GONE
+                            } else {
+                                Toast.makeText(this@MainActivity, "Could not register issuer.", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                    return@launch
+                }
+
                 val payload = ReceiptPayloadV4.fromQrJsonString(payloadString)
 
                 if (payload == null) {
