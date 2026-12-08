@@ -1,3 +1,4 @@
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -48,14 +49,15 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.8.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
 
-    // ZXing Core - for encoding/decoding QR bitmaps
+    // QR encoding and scanning
     implementation("com.google.zxing:core:3.5.3")
-    
-    // ZXing Embedded - for the live in-app camera scanner (ScanContract)
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
     // PDF reading, editing and QR embedding
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+
+    // WinZip AES encryption and decryption
+    implementation("net.lingala.zip4j:zip4j:2.11.6")
 }
